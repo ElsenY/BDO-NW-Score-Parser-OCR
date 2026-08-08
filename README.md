@@ -20,7 +20,7 @@ endpoint runs.
 ## Run
 
 ```sh
-go run .
+go run ./cmd
 ```
 
 The service listens on `:3000` by default. Upload a screenshot in the
@@ -58,3 +58,22 @@ curl http://localhost:3000/healthz
 `OCR_CONCURRENCY=1` is intentional: every PaddleOCR process loads multiple
 models and can use substantial memory. Increase it only after measuring the
 server's available RAM.
+
+## Architecture
+
+The Go service uses hexagonal architecture so the application core is isolated
+from HTTP and Python process details:
+
+```text
+cmd/main.go                              composition root
+internal/core/ports/                     inbound and outbound contracts
+internal/core/services/                  application use cases
+internal/adapters/inbound/httpapi/       Fiber routes and upload handling
+internal/adapters/outbound/pythonocr/    Python OCR process adapter
+internal/config/                         environment and path configuration
+```
+
+Dependencies point toward `internal/core`: the HTTP adapter invokes the
+`ScoreboardUseCase` inbound port, and the application service invokes the
+`OCREngine` outbound port. `cmd/main.go` creates the concrete adapters and wires
+them together.

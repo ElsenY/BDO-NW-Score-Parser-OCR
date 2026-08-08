@@ -1,9 +1,9 @@
-package main
+package httpapi
 
 import (
 	"bytes"
 	"context"
-	"errors"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -12,24 +12,28 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
+
+	"bdo-node-war-score-parser/internal/core/ports"
 )
 
-type fakeOCRRunner struct {
+type fakeScoreboardUseCase struct {
 	result    []byte
 	err       error
 	received  []byte
 	imageName string
 }
 
-func (r *fakeOCRRunner) parse(_ context.Context, imagePath string) ([]byte, error) {
+func (f *fakeScoreboardUseCase) ParseScoreboard(
+	_ context.Context,
+	imagePath string,
+) ([]byte, error) {
 	content, err := os.ReadFile(imagePath)
 	if err != nil {
 		return nil, err
 	}
-	r.received = content
-	r.imageName = filepath.Base(imagePath)
-	return r.result, r.err
+	f.received = content
+	f.imageName = filepath.Base(imagePath)
+	return f.result, f.err
 }
 
 func TestParseScoreboardReturnsOCRJSON(t *testing.T) {
@@ -38,8 +42,8 @@ func TestParseScoreboardReturnsOCRJSON(t *testing.T) {
 		[]byte("test image bytes")...,
 	)
 	expected := []byte(`{"date":"2026-07-25","result":"WIN","rows":[]}`)
-	runner := &fakeOCRRunner{result: expected}
-	app := newApp(runner, 1024*1024, time.Second)
+	useCase := &fakeScoreboardUseCase{result: expected}
+	app := New(useCase, 1024*1024)
 
 	request := multipartRequest(t, "/v1/parse", "image", "../../score board.jpg", image)
 	response, err := app.Test(request, -1)
@@ -59,11 +63,11 @@ func TestParseScoreboardReturnsOCRJSON(t *testing.T) {
 	if !bytes.Equal(body, expected) {
 		t.Fatalf("body = %s, want %s", body, expected)
 	}
-	if !bytes.Equal(runner.received, image) {
-		t.Fatalf("runner received different image bytes")
+	if !bytes.Equal(useCase.received, image) {
+		t.Fatalf("use case received different image bytes")
 	}
-	if runner.imageName != "score_board.png" {
-		t.Fatalf("image name = %q, want %q", runner.imageName, "score_board.png")
+	if useCase.imageName != "score_board.png" {
+		t.Fatalf("image name = %q, want %q", useCase.imageName, "score_board.png")
 	}
 	if contentType := response.Header.Get("Content-Type"); contentType != "application/json" {
 		t.Fatalf("Content-Type = %q", contentType)
@@ -71,7 +75,7 @@ func TestParseScoreboardReturnsOCRJSON(t *testing.T) {
 }
 
 func TestParseScoreboardRequiresImageField(t *testing.T) {
-	app := newApp(&fakeOCRRunner{}, 1024*1024, time.Second)
+	app := New(&fakeScoreboardUseCase{}, 1024*1024)
 	request := multipartRequest(t, "/v1/parse", "wrong-field", "score.png", pngBytes())
 
 	response, err := app.Test(request, -1)
@@ -86,7 +90,7 @@ func TestParseScoreboardRequiresImageField(t *testing.T) {
 }
 
 func TestParseScoreboardRejectsUnsupportedFiles(t *testing.T) {
-	app := newApp(&fakeOCRRunner{}, 1024*1024, time.Second)
+	app := New(&fakeScoreboardUseCase{}, 1024*1024)
 	request := multipartRequest(t, "/v1/parse", "image", "not-an-image.png", []byte("hello"))
 
 	response, err := app.Test(request, -1)
@@ -105,7 +109,7 @@ func TestParseScoreboardRejectsUnsupportedFiles(t *testing.T) {
 }
 
 func TestParseScoreboardRejectsEmptyFiles(t *testing.T) {
-	app := newApp(&fakeOCRRunner{}, 1024*1024, time.Second)
+	app := New(&fakeScoreboardUseCase{}, 1024*1024)
 	request := multipartRequest(t, "/v1/parse", "image", "empty.png", nil)
 
 	response, err := app.Test(request, -1)
@@ -124,10 +128,10 @@ func TestParseScoreboardRejectsEmptyFiles(t *testing.T) {
 }
 
 func TestParseScoreboardMapsOCRFailureToUnprocessableEntity(t *testing.T) {
-	runner := &fakeOCRRunner{
-		err: &ocrProcessError{err: errors.New("exit status 1"), output: "anchor not found"},
+	useCase := &fakeScoreboardUseCase{
+		err: fmt.Errorf("%w: anchor not found", ports.ErrUnprocessableScoreboard),
 	}
-	app := newApp(runner, 1024*1024, time.Second)
+	app := New(useCase, 1024*1024)
 	request := multipartRequest(t, "/v1/parse", "image", "score.png", pngBytes())
 
 	response, err := app.Test(request, -1)
@@ -146,7 +150,7 @@ func TestParseScoreboardMapsOCRFailureToUnprocessableEntity(t *testing.T) {
 }
 
 func TestHealthCheck(t *testing.T) {
-	app := newApp(&fakeOCRRunner{}, 1024*1024, time.Second)
+	app := New(&fakeScoreboardUseCase{}, 1024*1024)
 	response, err := app.Test(httptest.NewRequest(http.MethodGet, "/healthz", nil), -1)
 	if err != nil {
 		t.Fatalf("request failed: %v", err)

@@ -1,4 +1,4 @@
-package main
+package pythonocr
 
 import (
 	"context"
@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-func TestPythonOCRRunnerReturnsGeneratedJSON(t *testing.T) {
+func TestRunnerReturnsGeneratedJSON(t *testing.T) {
 	python, err := exec.LookPath("python3")
 	if err != nil {
 		t.Skip("python3 is not installed")
@@ -43,11 +43,11 @@ args.output.mkdir(exist_ok=True)
 		t.Fatal(err)
 	}
 
-	runner := newPythonOCRRunner(python, scriptPath, directory, 1)
+	runner := New(python, scriptPath, directory, 1)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	result, err := runner.parse(ctx, imagePath)
+	result, err := runner.ExtractScoreboard(ctx, imagePath)
 	if err != nil {
 		t.Fatalf("parse failed: %v", err)
 	}
@@ -65,4 +65,11 @@ args.output.mkdir(exist_ok=True)
 	if payload.Rows == nil {
 		t.Fatal("rows should be present")
 	}
+}
+
+func pngBytes() []byte {
+	return append(
+		[]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'},
+		[]byte("test")...,
+	)
 }

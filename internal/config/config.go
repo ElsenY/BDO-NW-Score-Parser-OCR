@@ -1,8 +1,7 @@
-package main
+package config
 
 import (
 	"fmt"
-	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,45 +10,20 @@ import (
 	"time"
 )
 
-type config struct {
-	address        string
-	pythonBin      string
-	scriptPath     string
-	classIconsPath string
-	maxUploadBytes int64
-	ocrTimeout     time.Duration
-	ocrConcurrency int
+type Config struct {
+	Address        string
+	PythonBin      string
+	ScriptPath     string
+	ClassIconsPath string
+	MaxUploadBytes int64
+	OCRTimeout     time.Duration
+	OCRConcurrency int
 }
 
-func main() {
-	cfg, err := loadConfig()
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	runner := newPythonOCRRunner(
-		cfg.pythonBin,
-		cfg.scriptPath,
-		cfg.classIconsPath,
-		cfg.ocrConcurrency,
-	)
-	app := newApp(runner, cfg.maxUploadBytes, cfg.ocrTimeout)
-
-	log.Printf("BDO Node War OCR API listening on %s", cfg.address)
-	log.Printf(
-		"OCR command: %s %s (timeout %s, concurrency %d)",
-		cfg.pythonBin,
-		cfg.scriptPath,
-		cfg.ocrTimeout,
-		cfg.ocrConcurrency,
-	)
-	log.Fatal(app.Listen(cfg.address))
-}
-
-func loadConfig() (config, error) {
+func Load() (Config, error) {
 	workingDirectory, err := os.Getwd()
 	if err != nil {
-		return config{}, fmt.Errorf("get working directory: %w", err)
+		return Config{}, fmt.Errorf("get working directory: %w", err)
 	}
 
 	address := strings.TrimSpace(os.Getenv("HTTP_ADDR"))
@@ -66,10 +40,10 @@ func loadConfig() (config, error) {
 		envOrDefault("OCR_SCRIPT", "node_war_scoreboard_ocr.py"),
 	)
 	if err != nil {
-		return config{}, fmt.Errorf("resolve OCR_SCRIPT: %w", err)
+		return Config{}, fmt.Errorf("resolve OCR_SCRIPT: %w", err)
 	}
 	if err := requireFile(scriptPath, "OCR script"); err != nil {
-		return config{}, err
+		return Config{}, err
 	}
 
 	classIconsPath, err := absolutePath(
@@ -77,42 +51,42 @@ func loadConfig() (config, error) {
 		envOrDefault("CLASS_ICONS_DIR", filepath.Join("assets", "class_icons")),
 	)
 	if err != nil {
-		return config{}, fmt.Errorf("resolve CLASS_ICONS_DIR: %w", err)
+		return Config{}, fmt.Errorf("resolve CLASS_ICONS_DIR: %w", err)
 	}
 	if err := requireFile(filepath.Join(classIconsPath, "manifest.json"), "class-icon manifest"); err != nil {
-		return config{}, err
+		return Config{}, err
 	}
 
 	pythonBin, err := resolvePython(workingDirectory)
 	if err != nil {
-		return config{}, err
+		return Config{}, err
 	}
 
 	maxUploadMB, err := positiveIntEnv("MAX_UPLOAD_MB", 25)
 	if err != nil {
-		return config{}, err
+		return Config{}, err
 	}
 	ocrConcurrency, err := positiveIntEnv("OCR_CONCURRENCY", 1)
 	if err != nil {
-		return config{}, err
+		return Config{}, err
 	}
 
 	ocrTimeout := 10 * time.Minute
 	if value := strings.TrimSpace(os.Getenv("OCR_TIMEOUT")); value != "" {
 		ocrTimeout, err = time.ParseDuration(value)
 		if err != nil || ocrTimeout <= 0 {
-			return config{}, fmt.Errorf("OCR_TIMEOUT must be a positive Go duration such as 10m")
+			return Config{}, fmt.Errorf("OCR_TIMEOUT must be a positive Go duration such as 10m")
 		}
 	}
 
-	return config{
-		address:        address,
-		pythonBin:      pythonBin,
-		scriptPath:     scriptPath,
-		classIconsPath: classIconsPath,
-		maxUploadBytes: int64(maxUploadMB) * 1024 * 1024,
-		ocrTimeout:     ocrTimeout,
-		ocrConcurrency: ocrConcurrency,
+	return Config{
+		Address:        address,
+		PythonBin:      pythonBin,
+		ScriptPath:     scriptPath,
+		ClassIconsPath: classIconsPath,
+		MaxUploadBytes: int64(maxUploadMB) * 1024 * 1024,
+		OCRTimeout:     ocrTimeout,
+		OCRConcurrency: ocrConcurrency,
 	}, nil
 }
 

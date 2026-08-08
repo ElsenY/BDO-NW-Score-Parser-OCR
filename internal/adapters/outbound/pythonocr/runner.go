@@ -1,4 +1,4 @@
-package main
+package pythonocr
 
 import (
 	"bytes"
@@ -9,42 +9,43 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+
+	"bdo-node-war-score-parser/internal/core/ports"
 )
 
-type ocrRunner interface {
-	parse(ctx context.Context, imagePath string) ([]byte, error)
-}
-
-type pythonOCRRunner struct {
+// Runner adapts the Python OCR script to the core OCREngine port.
+type Runner struct {
 	pythonBin      string
 	scriptPath     string
 	classIconsPath string
 	slots          chan struct{}
 }
 
-type ocrProcessError struct {
+var _ ports.OCREngine = (*Runner)(nil)
+
+type processError struct {
 	err    error
 	output string
 }
 
-func (e *ocrProcessError) Error() string {
+func (e *processError) Error() string {
 	if e.output == "" {
 		return fmt.Sprintf("OCR process failed: %v", e.err)
 	}
 	return fmt.Sprintf("OCR process failed: %v\n%s", e.err, e.output)
 }
 
-func (e *ocrProcessError) Unwrap() error {
+func (e *processError) Unwrap() error {
 	return e.err
 }
 
-func newPythonOCRRunner(
+func New(
 	pythonBin string,
 	scriptPath string,
 	classIconsPath string,
 	concurrency int,
-) *pythonOCRRunner {
-	return &pythonOCRRunner{
+) *Runner {
+	return &Runner{
 		pythonBin:      pythonBin,
 		scriptPath:     scriptPath,
 		classIconsPath: classIconsPath,
@@ -52,7 +53,10 @@ func newPythonOCRRunner(
 	}
 }
 
-func (r *pythonOCRRunner) parse(ctx context.Context, imagePath string) ([]byte, error) {
+func (r *Runner) ExtractScoreboard(
+	ctx context.Context,
+	imagePath string,
+) ([]byte, error) {
 	select {
 	case r.slots <- struct{}{}:
 		defer func() { <-r.slots }()
@@ -86,10 +90,11 @@ func (r *pythonOCRRunner) parse(ctx context.Context, imagePath string) ([]byte, 
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return nil, context.DeadlineExceeded
 		}
-		return nil, &ocrProcessError{
+		failure := &processError{
 			err:    err,
 			output: tail(processOutput.String(), 6000),
 		}
+		return nil, fmt.Errorf("%w: %w", ports.ErrUnprocessableScoreboard, failure)
 	}
 
 	stem := imagePath[:len(imagePath)-len(filepath.Ext(imagePath))]
