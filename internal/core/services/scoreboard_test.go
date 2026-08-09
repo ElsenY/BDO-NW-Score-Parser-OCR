@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"bdo-node-war-score-parser/internal/core/ports"
 )
 
 type blockingOCREngine struct{}
@@ -18,7 +20,11 @@ func (blockingOCREngine) ExtractScoreboard(
 }
 
 func TestScoreboardEnforcesTimeout(t *testing.T) {
-	service := NewScoreboard(blockingOCREngine{}, time.Millisecond)
+	service := NewScoreboard(
+		blockingOCREngine{},
+		time.Millisecond,
+		ports.NopLogger{},
+	)
 
 	_, err := service.ParseScoreboard(context.Background(), "scoreboard.png")
 	if !errors.Is(err, context.DeadlineExceeded) {

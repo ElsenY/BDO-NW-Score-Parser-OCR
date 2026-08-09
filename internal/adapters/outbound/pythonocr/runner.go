@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"time"
 
 	"bdo-node-war-score-parser/internal/core/ports"
 )
@@ -19,6 +20,7 @@ type Runner struct {
 	scriptPath     string
 	classIconsPath string
 	slots          chan struct{}
+	logger         ports.Logger
 }
 
 var _ ports.OCREngine = (*Runner)(nil)
@@ -44,12 +46,17 @@ func New(
 	scriptPath string,
 	classIconsPath string,
 	concurrency int,
+	logger ports.Logger,
 ) *Runner {
+	if logger == nil {
+		logger = ports.NopLogger{}
+	}
 	return &Runner{
 		pythonBin:      pythonBin,
 		scriptPath:     scriptPath,
 		classIconsPath: classIconsPath,
 		slots:          make(chan struct{}, concurrency),
+		logger:         logger,
 	}
 }
 
@@ -57,12 +64,30 @@ func (r *Runner) ExtractScoreboard(
 	ctx context.Context,
 	imagePath string,
 ) ([]byte, error) {
+	requestID := ports.RequestID(ctx)
+	waitStartedAt := time.Now()
+	r.logger.Debugw(
+		"waiting for OCR worker",
+		"request_id", requestID,
+		"image_name", filepath.Base(imagePath),
+	)
 	select {
 	case r.slots <- struct{}{}:
 		defer func() { <-r.slots }()
 	case <-ctx.Done():
+		r.logger.Warnw(
+			"OCR worker wait canceled",
+			"request_id", requestID,
+			"wait_ms", time.Since(waitStartedAt).Milliseconds(),
+			"error", ctx.Err(),
+		)
 		return nil, ctx.Err()
 	}
+	r.logger.Debugw(
+		"OCR worker acquired",
+		"request_id", requestID,
+		"wait_ms", time.Since(waitStartedAt).Milliseconds(),
+	)
 
 	workingDirectory := filepath.Dir(imagePath)
 	outputDirectory := filepath.Join(workingDirectory, "output")
@@ -86,10 +111,27 @@ func (r *Runner) ExtractScoreboard(
 	command.Stdout = &processOutput
 	command.Stderr = &processOutput
 
+	processStartedAt := time.Now()
+	r.logger.Infow(
+		"Python OCR process started",
+		"request_id", requestID,
+		"image_name", filepath.Base(imagePath),
+	)
 	if err := command.Run(); err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			r.logger.Errorw(
+				"Python OCR process timed out",
+				"request_id", requestID,
+				"duration_ms", time.Since(processStartedAt).Milliseconds(),
+			)
 			return nil, context.DeadlineExceeded
 		}
+		r.logger.Errorw(
+			"Python OCR process failed",
+			"request_id", requestID,
+			"duration_ms", time.Since(processStartedAt).Milliseconds(),
+			"error", err,
+		)
 		failure := &processError{
 			err:    err,
 			output: tail(processOutput.String(), 6000),
@@ -106,6 +148,12 @@ func (r *Runner) ExtractScoreboard(
 	if !json.Valid(result) {
 		return nil, fmt.Errorf("OCR script produced invalid JSON")
 	}
+	r.logger.Infow(
+		"Python OCR process completed",
+		"request_id", requestID,
+		"duration_ms", time.Since(processStartedAt).Milliseconds(),
+		"result_bytes", len(result),
+	)
 	return result, nil
 }
 

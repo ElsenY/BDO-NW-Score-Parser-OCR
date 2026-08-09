@@ -11,12 +11,20 @@ import (
 type Scoreboard struct {
 	ocr     ports.OCREngine
 	timeout time.Duration
+	logger  ports.Logger
 }
 
 var _ ports.ScoreboardUseCase = (*Scoreboard)(nil)
 
-func NewScoreboard(ocr ports.OCREngine, timeout time.Duration) *Scoreboard {
-	return &Scoreboard{ocr: ocr, timeout: timeout}
+func NewScoreboard(
+	ocr ports.OCREngine,
+	timeout time.Duration,
+	logger ports.Logger,
+) *Scoreboard {
+	if logger == nil {
+		logger = ports.NopLogger{}
+	}
+	return &Scoreboard{ocr: ocr, timeout: timeout, logger: logger}
 }
 
 func (s *Scoreboard) ParseScoreboard(
@@ -26,5 +34,30 @@ func (s *Scoreboard) ParseScoreboard(
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
-	return s.ocr.ExtractScoreboard(ctx, imagePath)
+	startedAt := time.Now()
+	requestID := ports.RequestID(ctx)
+	s.logger.Infow(
+		"scoreboard OCR started",
+		"request_id", requestID,
+		"mode", "parse_only",
+	)
+	result, err := s.ocr.ExtractScoreboard(ctx, imagePath)
+	if err != nil {
+		s.logger.Errorw(
+			"scoreboard OCR failed",
+			"request_id", requestID,
+			"mode", "parse_only",
+			"duration_ms", time.Since(startedAt).Milliseconds(),
+			"error", err,
+		)
+		return nil, err
+	}
+	s.logger.Infow(
+		"scoreboard OCR completed",
+		"request_id", requestID,
+		"mode", "parse_only",
+		"duration_ms", time.Since(startedAt).Milliseconds(),
+		"result_bytes", len(result),
+	)
+	return result, nil
 }

@@ -26,6 +26,7 @@ from typing import Any, Iterable, Sequence
 
 IMAGE_SUFFIXES = {".bmp", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}
 DEFAULT_CLASS_ICON_DIR = Path(__file__).resolve().parent / "assets" / "class_icons"
+PARSER_VERSION = "1.0.0"
 
 # Numeric/time column centers measured as fractions of the screenshot width.
 # The separate class column is an icon and is not recognized by this OCR script.
@@ -724,14 +725,20 @@ def write_json(
     anchor: Detection,
     table_box: tuple[int, int, int, int],
     rows: Sequence[ScoreboardRow],
+    image_size: tuple[int, int],
+    class_recognition: dict[str, int] | None,
+    warnings: Sequence[str],
 ) -> None:
     payload = {
         "source": str(source),
         "date": metadata.date,
         "result": metadata.result,
         "raw_date_text": metadata.raw_date_text,
+        "parser_version": PARSER_VERSION,
         "anchor": asdict(anchor),
         "table_box": table_box,
+        "image": {"width": image_size[0], "height": image_size[1]},
+        "warnings": list(warnings),
         "columns": OUTPUT_COLUMN_NAMES,
         "rows": [
             {
@@ -742,6 +749,8 @@ def write_json(
             for row in rows
         ],
     }
+    if class_recognition is not None:
+        payload["class_recognition"] = class_recognition
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
@@ -838,6 +847,7 @@ def main() -> int:
             metadata = extract_metadata(detections, anchor)
             filled: list[tuple[int, str]] = []
             corrected: list[tuple[int, str]] = []
+            class_recognition: dict[str, int] | None = None
             if cell_recognizer is not None:
                 filled, corrected = fill_missing_cells(image, rows, cell_recognizer)
                 print(
@@ -855,6 +865,15 @@ def main() -> int:
                     f"Matched {matched} class icon(s); left {ambiguous} "
                     "ambiguous icon(s) blank."
                 )
+                class_recognition = {"matched": matched, "ambiguous": ambiguous}
+
+            warnings: list[str] = []
+            if not metadata.date:
+                warnings.append("date_not_detected")
+            if not metadata.result:
+                warnings.append("result_not_detected")
+            if class_recognition and class_recognition["ambiguous"] > 0:
+                warnings.append("ambiguous_class_icons")
 
             stem = source.stem
             write_csv(args.output / f"{stem}.csv", metadata, rows)
@@ -865,6 +884,9 @@ def main() -> int:
                 anchor,
                 table_box,
                 rows,
+                image_size,
+                class_recognition,
+                warnings,
             )
             write_annotated_image(
                 source,

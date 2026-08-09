@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"bdo-node-war-score-parser/internal/core/ports"
 )
 
 func TestRunnerReturnsGeneratedJSON(t *testing.T) {
@@ -43,7 +45,7 @@ args.output.mkdir(exist_ok=True)
 		t.Fatal(err)
 	}
 
-	runner := New(python, scriptPath, directory, 1)
+	runner := New(python, scriptPath, directory, 1, ports.NopLogger{})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 

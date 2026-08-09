@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,6 +13,9 @@ import (
 
 type Config struct {
 	Address        string
+	DatabaseURL    string
+	SupabaseURL    string
+	SupabaseAPIKey string
 	PythonBin      string
 	ScriptPath     string
 	ClassIconsPath string
@@ -33,6 +37,23 @@ func Load() (Config, error) {
 		} else {
 			address = ":3000"
 		}
+	}
+	databaseURL, err := requiredEnv("DATABASE_URL")
+	if err != nil {
+		return Config{}, err
+	}
+	supabaseURL, err := requiredEnv("SUPABASE_URL")
+	if err != nil {
+		return Config{}, err
+	}
+	supabaseAPIKey := strings.TrimSpace(os.Getenv("SUPABASE_PUBLISHABLE_KEY"))
+	if supabaseAPIKey == "" {
+		supabaseAPIKey = strings.TrimSpace(os.Getenv("SUPABASE_ANON_KEY"))
+	}
+	if supabaseAPIKey == "" {
+		return Config{}, errors.New(
+			"SUPABASE_PUBLISHABLE_KEY or SUPABASE_ANON_KEY must be set",
+		)
 	}
 
 	scriptPath, err := absolutePath(
@@ -81,6 +102,9 @@ func Load() (Config, error) {
 
 	return Config{
 		Address:        address,
+		DatabaseURL:    databaseURL,
+		SupabaseURL:    supabaseURL,
+		SupabaseAPIKey: supabaseAPIKey,
 		PythonBin:      pythonBin,
 		ScriptPath:     scriptPath,
 		ClassIconsPath: classIconsPath,
@@ -88,6 +112,14 @@ func Load() (Config, error) {
 		OCRTimeout:     ocrTimeout,
 		OCRConcurrency: ocrConcurrency,
 	}, nil
+}
+
+func requiredEnv(name string) (string, error) {
+	value := strings.TrimSpace(os.Getenv(name))
+	if value == "" {
+		return "", fmt.Errorf("%s must be set", name)
+	}
+	return value, nil
 }
 
 func resolvePython(workingDirectory string) (string, error) {
