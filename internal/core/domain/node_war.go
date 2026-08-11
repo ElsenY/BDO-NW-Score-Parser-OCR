@@ -34,13 +34,14 @@ type NodeWarPlayer struct {
 }
 
 type OCRMetadata struct {
-	SchemaVersion    int                  `json:"schema_version"`
-	ParserVersion    string               `json:"parser_version"`
-	Anchor           *OCRAnchor           `json:"anchor,omitempty"`
-	TableBox         *[4]int              `json:"table_box,omitempty"`
-	Image            *OCRImage            `json:"image,omitempty"`
-	ClassRecognition *OCRClassRecognition `json:"class_recognition,omitempty"`
-	Warnings         []string             `json:"warnings,omitempty"`
+	SchemaVersion     int                   `json:"schema_version"`
+	ParserVersion     string                `json:"parser_version"`
+	Anchor            *OCRAnchor            `json:"anchor,omitempty"`
+	TableBox          *[4]int               `json:"table_box,omitempty"`
+	Image             *OCRImage             `json:"image,omitempty"`
+	ClassRecognition  *OCRClassRecognition  `json:"class_recognition,omitempty"`
+	FamilyRecognition *OCRFamilyRecognition `json:"family_recognition,omitempty"`
+	Warnings          []string              `json:"warnings,omitempty"`
 }
 
 type OCRAnchor struct {
@@ -55,6 +56,12 @@ type OCRImage struct {
 
 type OCRClassRecognition struct {
 	Matched   int `json:"matched"`
+	Ambiguous int `json:"ambiguous"`
+}
+
+type OCRFamilyRecognition struct {
+	Verified  int `json:"verified"`
+	Corrected int `json:"corrected"`
 	Ambiguous int `json:"ambiguous"`
 }
 

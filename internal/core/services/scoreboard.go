@@ -9,9 +9,10 @@ import (
 
 // Scoreboard coordinates the scoreboard parsing use case.
 type Scoreboard struct {
-	ocr     ports.OCREngine
-	timeout time.Duration
-	logger  ports.Logger
+	ocr      ports.OCREngine
+	timeout  time.Duration
+	logger   ports.Logger
+	archiver ports.ParseFailureArchiver
 }
 
 var _ ports.ScoreboardUseCase = (*Scoreboard)(nil)
@@ -20,11 +21,20 @@ func NewScoreboard(
 	ocr ports.OCREngine,
 	timeout time.Duration,
 	logger ports.Logger,
+	archiver ports.ParseFailureArchiver,
 ) *Scoreboard {
 	if logger == nil {
 		logger = ports.NopLogger{}
 	}
-	return &Scoreboard{ocr: ocr, timeout: timeout, logger: logger}
+	if archiver == nil {
+		archiver = ports.NopParseFailureArchiver{}
+	}
+	return &Scoreboard{
+		ocr:      ocr,
+		timeout:  timeout,
+		logger:   logger,
+		archiver: archiver,
+	}
 }
 
 func (s *Scoreboard) ParseScoreboard(
@@ -43,6 +53,7 @@ func (s *Scoreboard) ParseScoreboard(
 	)
 	result, err := s.ocr.ExtractScoreboard(ctx, imagePath)
 	if err != nil {
+		archiveParseFailure(ctx, s.archiver, s.logger, imagePath, "ocr", nil, err)
 		s.logger.Errorw(
 			"scoreboard OCR failed",
 			"request_id", requestID,

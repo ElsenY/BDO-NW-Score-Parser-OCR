@@ -16,11 +16,14 @@ import (
 
 // Runner adapts the Python OCR script to the core OCREngine port.
 type Runner struct {
-	pythonBin      string
-	scriptPath     string
-	classIconsPath string
-	slots          chan struct{}
-	logger         ports.Logger
+	pythonBin              string
+	scriptPath             string
+	classIconsPath         string
+	language               string
+	cellRecognitionModel   string
+	familyRecognitionModel string
+	slots                  chan struct{}
+	logger                 ports.Logger
 }
 
 var _ ports.OCREngine = (*Runner)(nil)
@@ -45,6 +48,9 @@ func New(
 	pythonBin string,
 	scriptPath string,
 	classIconsPath string,
+	language string,
+	cellRecognitionModel string,
+	familyRecognitionModel string,
 	concurrency int,
 	logger ports.Logger,
 ) *Runner {
@@ -52,11 +58,14 @@ func New(
 		logger = ports.NopLogger{}
 	}
 	return &Runner{
-		pythonBin:      pythonBin,
-		scriptPath:     scriptPath,
-		classIconsPath: classIconsPath,
-		slots:          make(chan struct{}, concurrency),
-		logger:         logger,
+		pythonBin:              pythonBin,
+		scriptPath:             scriptPath,
+		classIconsPath:         classIconsPath,
+		language:               language,
+		cellRecognitionModel:   cellRecognitionModel,
+		familyRecognitionModel: familyRecognitionModel,
+		slots:                  make(chan struct{}, concurrency),
+		logger:                 logger,
 	}
 }
 
@@ -102,6 +111,12 @@ func (r *Runner) ExtractScoreboard(
 		filepath.Base(outputDirectory),
 		"--class-icons",
 		r.classIconsPath,
+		"--lang",
+		r.language,
+		"--cell-recognition-model",
+		r.cellRecognitionModel,
+		"--family-recognition-model",
+		r.familyRecognitionModel,
 	}
 	command := exec.CommandContext(ctx, r.pythonBin, arguments...)
 	command.Dir = workingDirectory

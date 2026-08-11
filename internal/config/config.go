@@ -12,16 +12,22 @@ import (
 )
 
 type Config struct {
-	Address        string
-	DatabaseURL    string
-	SupabaseURL    string
-	SupabaseAPIKey string
-	PythonBin      string
-	ScriptPath     string
-	ClassIconsPath string
-	MaxUploadBytes int64
-	OCRTimeout     time.Duration
-	OCRConcurrency int
+	Address                   string
+	DatabaseURL               string
+	SupabaseURL               string
+	SupabaseAPIKey            string
+	PythonBin                 string
+	ScriptPath                string
+	ClassIconsPath            string
+	FailedOutputPath          string
+	OCRLanguage               string
+	OCRCellRecognitionModel   string
+	OCRFamilyRecognitionModel string
+	MaxUploadBytes            int64
+	MaxBatchImages            int
+	OCRTimeout                time.Duration
+	OCRConcurrency            int
+	ImportJobRetention        time.Duration
 }
 
 func Load() (Config, error) {
@@ -77,6 +83,13 @@ func Load() (Config, error) {
 	if err := requireFile(filepath.Join(classIconsPath, "manifest.json"), "class-icon manifest"); err != nil {
 		return Config{}, err
 	}
+	failedOutputPath, err := absolutePath(
+		workingDirectory,
+		envOrDefault("FAILED_OUTPUT_DIR", "failed"),
+	)
+	if err != nil {
+		return Config{}, fmt.Errorf("resolve FAILED_OUTPUT_DIR: %w", err)
+	}
 
 	pythonBin, err := resolvePython(workingDirectory)
 	if err != nil {
@@ -87,10 +100,23 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	maxBatchImages, err := positiveIntEnv("MAX_BATCH_IMAGES", 10)
+	if err != nil {
+		return Config{}, err
+	}
 	ocrConcurrency, err := positiveIntEnv("OCR_CONCURRENCY", 1)
 	if err != nil {
 		return Config{}, err
 	}
+	ocrLanguage := envOrDefault("OCR_LANG", "en")
+	ocrCellRecognitionModel := envOrDefault(
+		"OCR_CELL_RECOGNITION_MODEL",
+		"PP-OCRv6_medium_rec",
+	)
+	ocrFamilyRecognitionModel := envOrDefault(
+		"OCR_FAMILY_RECOGNITION_MODEL",
+		"th_PP-OCRv5_mobile_rec",
+	)
 
 	ocrTimeout := 10 * time.Minute
 	if value := strings.TrimSpace(os.Getenv("OCR_TIMEOUT")); value != "" {
@@ -99,18 +125,33 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("OCR_TIMEOUT must be a positive Go duration such as 10m")
 		}
 	}
+	importJobRetention := 24 * time.Hour
+	if value := strings.TrimSpace(os.Getenv("IMPORT_JOB_RETENTION")); value != "" {
+		importJobRetention, err = time.ParseDuration(value)
+		if err != nil || importJobRetention <= 0 {
+			return Config{}, fmt.Errorf(
+				"IMPORT_JOB_RETENTION must be a positive Go duration such as 24h",
+			)
+		}
+	}
 
 	return Config{
-		Address:        address,
-		DatabaseURL:    databaseURL,
-		SupabaseURL:    supabaseURL,
-		SupabaseAPIKey: supabaseAPIKey,
-		PythonBin:      pythonBin,
-		ScriptPath:     scriptPath,
-		ClassIconsPath: classIconsPath,
-		MaxUploadBytes: int64(maxUploadMB) * 1024 * 1024,
-		OCRTimeout:     ocrTimeout,
-		OCRConcurrency: ocrConcurrency,
+		Address:                   address,
+		DatabaseURL:               databaseURL,
+		SupabaseURL:               supabaseURL,
+		SupabaseAPIKey:            supabaseAPIKey,
+		PythonBin:                 pythonBin,
+		ScriptPath:                scriptPath,
+		ClassIconsPath:            classIconsPath,
+		FailedOutputPath:          failedOutputPath,
+		OCRLanguage:               ocrLanguage,
+		OCRCellRecognitionModel:   ocrCellRecognitionModel,
+		OCRFamilyRecognitionModel: ocrFamilyRecognitionModel,
+		MaxUploadBytes:            int64(maxUploadMB) * 1024 * 1024,
+		MaxBatchImages:            maxBatchImages,
+		OCRTimeout:                ocrTimeout,
+		OCRConcurrency:            ocrConcurrency,
+		ImportJobRetention:        importJobRetention,
 	}, nil
 }
 

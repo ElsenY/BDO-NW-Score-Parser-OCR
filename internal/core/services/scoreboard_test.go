@@ -24,6 +24,7 @@ func TestScoreboardEnforcesTimeout(t *testing.T) {
 		blockingOCREngine{},
 		time.Millisecond,
 		ports.NopLogger{},
+		ports.NopParseFailureArchiver{},
 	)
 
 	_, err := service.ParseScoreboard(context.Background(), "scoreboard.png")

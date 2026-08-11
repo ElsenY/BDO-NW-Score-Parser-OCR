@@ -21,6 +21,7 @@ type Repository struct {
 }
 
 var _ ports.NodeWarRepository = (*Repository)(nil)
+var _ ports.NodeWarReadRepository = (*Repository)(nil)
 
 func New(ctx context.Context, databaseURL string) (*Repository, error) {
 	config, err := pgxpool.ParseConfig(databaseURL)
@@ -47,6 +48,181 @@ func (r *Repository) Create(
 	ownerID string,
 	war domain.NodeWar,
 ) (string, error) {
+	return create(ctx, r.pool, ownerID, war)
+}
+
+func (r *Repository) GetByID(
+	ctx context.Context,
+	ownerID string,
+	nodeWarID string,
+) (domain.NodeWarScores, error) {
+	return getByID(ctx, r.pool, ownerID, nodeWarID)
+}
+
+func (r *Repository) ListByOwner(
+	ctx context.Context,
+	ownerID string,
+) (domain.NodeWarList, error) {
+	return listByOwner(ctx, r.pool, ownerID)
+}
+
+type transactionBeginner interface {
+	BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
+}
+
+type rowQueryer interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+func listByOwner(
+	ctx context.Context,
+	database rowQueryer,
+	ownerID string,
+) (domain.NodeWarList, error) {
+	ownerUUID, err := postgresUUID(ownerID)
+	if err != nil {
+		return domain.NodeWarList{}, err
+	}
+
+	var payload []byte
+	err = database.QueryRow(
+		ctx,
+		`select coalesce(
+			jsonb_agg(
+				listed.item
+				order by listed.war_date desc nulls last, listed.created_at desc
+			),
+			'[]'::jsonb
+		)
+		from (
+			select
+				nw.war_date,
+				nw.created_at,
+				jsonb_build_object(
+					'id', nw.id,
+					'war_date', nw.war_date,
+					'result', nw.result,
+					'source_file', nw.source_file,
+					'warnings', coalesce(nw.ocr_metadata->'warnings', '[]'::jsonb),
+					'player_count', (
+						select count(*)
+						from public.node_war_players player
+						where player.node_war_id = nw.id
+					),
+					'created_at', nw.created_at
+				) as item
+			from public.node_wars nw
+			where nw.user_id = $1
+		) listed`,
+		ownerUUID,
+	).Scan(&payload)
+	if err != nil {
+		return domain.NodeWarList{}, fmt.Errorf("list node wars: %w", err)
+	}
+
+	var nodeWars []domain.NodeWarSummary
+	if err := json.Unmarshal(payload, &nodeWars); err != nil {
+		return domain.NodeWarList{}, fmt.Errorf("decode node war list: %w", err)
+	}
+	if nodeWars == nil {
+		nodeWars = []domain.NodeWarSummary{}
+	}
+	for index := range nodeWars {
+		nodeWars[index].NeedsReview = nodeWars[index].WarDate == nil ||
+			nodeWars[index].Result == nil ||
+			len(nodeWars[index].Warnings) > 0
+	}
+	return domain.NodeWarList{NodeWars: nodeWars, Count: len(nodeWars)}, nil
+}
+
+func getByID(
+	ctx context.Context,
+	database rowQueryer,
+	ownerID string,
+	nodeWarID string,
+) (domain.NodeWarScores, error) {
+	ownerUUID, err := postgresUUID(ownerID)
+	if err != nil {
+		return domain.NodeWarScores{}, err
+	}
+	nodeWarUUID, err := postgresUUID(nodeWarID)
+	if err != nil {
+		return domain.NodeWarScores{}, ports.ErrNodeWarNotFound
+	}
+
+	var payload []byte
+	err = database.QueryRow(
+		ctx,
+		`select jsonb_build_object(
+			'id', nw.id,
+			'war_date', nw.war_date,
+			'result', nw.result,
+			'source_file', nw.source_file,
+			'raw_date_text', nw.raw_date_text,
+			'ocr_metadata', coalesce(nw.ocr_metadata, '{}'::jsonb),
+			'created_at', nw.created_at,
+			'players', coalesce((
+				select jsonb_agg(
+					jsonb_build_object(
+						'id', player.id,
+						'family_name', player.family_name,
+						'class', player.class,
+						'enemy_kill', player.enemy_kill,
+						'death', player.death,
+						'max_kill_streak', player.max_kill_streak,
+						'damage_dealt', player.damage_dealt,
+						'damage_taken', player.damage_taken,
+						'cc_hits', player.cc_hits,
+						'hp_healed', player.hp_healed,
+						'ally_hp_healed', player.ally_hp_healed,
+						'total_damage_to_fort', player.total_damage_to_fort,
+						'cannon_hits', player.cannon_hits,
+						'objects_destroyed_by_cannon', player.objects_destroyed_by_cannon,
+						'max_cannon_hit_distance', player.max_cannon_hit_distance,
+						'traps_triggered', player.traps_triggered,
+						'time_dead_seconds', player.time_dead_seconds,
+						'time_survived_seconds', player.time_survived_seconds,
+						'source_y', player.source_y,
+						'created_at', player.created_at
+					)
+					order by player.source_y nulls last, player.created_at, player.family_name
+				)
+				from public.node_war_players player
+				where player.node_war_id = nw.id
+			), '[]'::jsonb)
+		)
+		from public.node_wars nw
+		where nw.id = $1
+		  and nw.user_id = $2`,
+		nodeWarUUID,
+		ownerUUID,
+	).Scan(&payload)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.NodeWarScores{}, ports.ErrNodeWarNotFound
+	}
+	if err != nil {
+		return domain.NodeWarScores{}, fmt.Errorf("read node war scores: %w", err)
+	}
+
+	var scores domain.NodeWarScores
+	if err := json.Unmarshal(payload, &scores); err != nil {
+		return domain.NodeWarScores{}, fmt.Errorf("decode node war scores: %w", err)
+	}
+	if scores.Players == nil {
+		scores.Players = []domain.NodeWarPlayerScore{}
+	}
+	scores.NeedsReview = scores.WarDate == nil ||
+		scores.Result == nil ||
+		len(scores.OCRMetadata.Warnings) > 0
+	return scores, nil
+}
+
+func create(
+	ctx context.Context,
+	pool transactionBeginner,
+	ownerID string,
+	war domain.NodeWar,
+) (string, error) {
 	ownerUUID, err := postgresUUID(ownerID)
 	if err != nil {
 		return "", err
@@ -59,7 +235,7 @@ func (r *Repository) Create(
 		return "", errors.New("OCR metadata exceeds 16 KiB")
 	}
 
-	transaction, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	transaction, err := pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return "", fmt.Errorf("begin node war transaction: %w", err)
 	}
@@ -76,6 +252,7 @@ func (r *Repository) Create(
 			raw_date_text,
 			ocr_metadata
 		) values ($1, $2, $3, $4, $5, $6)
+		on conflict (war_date) do nothing
 		returning id`,
 		ownerUUID,
 		war.WarDate,
@@ -84,8 +261,24 @@ func (r *Repository) Create(
 		war.RawDateText,
 		json.RawMessage(metadata),
 	).Scan(&nodeWarID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = transaction.QueryRow(
+			ctx,
+			`select id
+			from public.node_wars
+			where war_date = $1
+			  and user_id = $2`,
+			war.WarDate,
+			ownerUUID,
+		).Scan(&nodeWarID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", errors.New(
+				"node war date already belongs to another user",
+			)
+		}
+	}
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("find or create node war: %w", err)
 	}
 
 	for index, player := range war.Players {
@@ -114,7 +307,8 @@ func (r *Repository) Create(
 			) values (
 				$1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
 				$11, $12, $13, $14, $15, $16, $17, $18, $19
-			)`,
+			)
+			on conflict (node_war_id, family_name) do nothing`,
 			nodeWarID,
 			player.FamilyName,
 			player.Class,

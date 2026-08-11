@@ -10,3 +10,4 @@ __pycache__/
 # Local API binaries and OCR output
 /bdo-node-war-score-parser
 /output/
+/failed/

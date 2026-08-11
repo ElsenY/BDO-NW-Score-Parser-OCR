@@ -18,6 +18,7 @@ func TestNormalizeScoreboardConvertsOCRValuesAndAllowsMetadata(t *testing.T) {
 		"table_box":[0,150,1920,1080],
 		"image":{"width":1920,"height":1080},
 		"class_recognition":{"matched":1,"ambiguous":0},
+		"family_recognition":{"verified":0,"corrected":1,"ambiguous":0},
 		"warnings":["not_allowlisted"],
 		"rows":[{
 			"family_name":"  APlayer  ",
@@ -66,6 +67,10 @@ func TestNormalizeScoreboardConvertsOCRValuesAndAllowsMetadata(t *testing.T) {
 	if player.TimeDeadSeconds == nil || *player.TimeDeadSeconds != 105 {
 		t.Fatalf("time dead = %v", player.TimeDeadSeconds)
 	}
+	if war.OCRMetadata.FamilyRecognition == nil ||
+		war.OCRMetadata.FamilyRecognition.Corrected != 1 {
+		t.Fatalf("family recognition = %+v", war.OCRMetadata.FamilyRecognition)
+	}
 	if player.TimeSurvivedSeconds == nil || *player.TimeSurvivedSeconds != 723 {
 		t.Fatalf("time survived = %v", player.TimeSurvivedSeconds)
 	}
@@ -97,6 +102,28 @@ func TestNormalizeScoreboardMarksIncompleteResultForReview(t *testing.T) {
 	}
 	if len(war.OCRMetadata.Warnings) != 3 {
 		t.Fatalf("warnings = %v", war.OCRMetadata.Warnings)
+	}
+}
+
+func TestNormalizeScoreboardPreservesThaiAndNormalizesUnicodeFamilyNames(t *testing.T) {
+	raw := []byte(`{
+		"date":"2026-08-10",
+		"result":"WIN",
+		"rows":[
+			{"family_name":"นักรบไทย"},
+			{"family_name":"Cafe\u0301"}
+		]
+	}`)
+
+	war, err := NormalizeScoreboard(raw, "score.png")
+	if err != nil {
+		t.Fatalf("normalize failed: %v", err)
+	}
+	if war.Players[0].FamilyName != "นักรบไทย" {
+		t.Fatalf("Thai family name = %q", war.Players[0].FamilyName)
+	}
+	if war.Players[1].FamilyName != "Café" {
+		t.Fatalf("normalized family name = %q", war.Players[1].FamilyName)
 	}
 }
 

@@ -10,21 +10,24 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 var ErrInvalidOCRResult = errors.New("invalid OCR result")
 
 type rawScoreboard struct {
-	Date             string               `json:"date"`
-	Result           string               `json:"result"`
-	RawDateText      string               `json:"raw_date_text"`
-	ParserVersion    string               `json:"parser_version"`
-	Anchor           rawAnchor            `json:"anchor"`
-	TableBox         []int                `json:"table_box"`
-	Image            rawImage             `json:"image"`
-	ClassRecognition *OCRClassRecognition `json:"class_recognition"`
-	Warnings         []string             `json:"warnings"`
-	Rows             []rawPlayer          `json:"rows"`
+	Date              string                `json:"date"`
+	Result            string                `json:"result"`
+	RawDateText       string                `json:"raw_date_text"`
+	ParserVersion     string                `json:"parser_version"`
+	Anchor            rawAnchor             `json:"anchor"`
+	TableBox          []int                 `json:"table_box"`
+	Image             rawImage              `json:"image"`
+	ClassRecognition  *OCRClassRecognition  `json:"class_recognition"`
+	FamilyRecognition *OCRFamilyRecognition `json:"family_recognition"`
+	Warnings          []string              `json:"warnings"`
+	Rows              []rawPlayer           `json:"rows"`
 }
 
 type rawAnchor struct {
@@ -123,7 +126,7 @@ func NormalizeScoreboard(
 }
 
 func normalizePlayer(row rawPlayer) (NodeWarPlayer, error) {
-	familyName := strings.TrimSpace(row.FamilyName)
+	familyName := norm.NFC.String(strings.TrimSpace(row.FamilyName))
 	if familyName == "" {
 		return NodeWarPlayer{}, errors.New("family_name: must not be blank")
 	}
@@ -396,12 +399,23 @@ func allowedMetadata(payload rawScoreboard, playerCount int) OCRMetadata {
 		value := *payload.ClassRecognition
 		metadata.ClassRecognition = &value
 	}
+	if payload.FamilyRecognition != nil &&
+		payload.FamilyRecognition.Verified >= 0 &&
+		payload.FamilyRecognition.Corrected >= 0 &&
+		payload.FamilyRecognition.Ambiguous >= 0 &&
+		payload.FamilyRecognition.Verified+
+			payload.FamilyRecognition.Corrected+
+			payload.FamilyRecognition.Ambiguous <= playerCount {
+		value := *payload.FamilyRecognition
+		metadata.FamilyRecognition = &value
+	}
 
 	allowedWarnings := map[string]struct{}{
-		"ambiguous_class_icons": {},
-		"date_not_detected":     {},
-		"missing_player_values": {},
-		"result_not_detected":   {},
+		"ambiguous_class_icons":  {},
+		"ambiguous_family_names": {},
+		"date_not_detected":      {},
+		"missing_player_values":  {},
+		"result_not_detected":    {},
 	}
 	seen := make(map[string]struct{})
 	for _, warning := range payload.Warnings {

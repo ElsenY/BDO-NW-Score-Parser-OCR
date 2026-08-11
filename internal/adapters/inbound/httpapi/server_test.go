@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"bdo-node-war-score-parser/internal/core/domain"
 	"bdo-node-war-score-parser/internal/core/ports"
@@ -51,26 +53,77 @@ func (l *recordingLogger) contains(message string) bool {
 	return false
 }
 
-type fakeImporter struct {
-	result      domain.ImportedNodeWar
-	err         error
-	called      bool
-	ownerID     string
-	sourceFile  string
-	imageExists bool
+type fakeImportJobs struct {
+	job           domain.ImportJob
+	jobs          []domain.ImportJob
+	found         bool
+	called        bool
+	enqueueCalls  int
+	ownerID       string
+	jobID         string
+	sourceFile    string
+	sourceFiles   []string
+	requestID     string
+	imageExists   bool
+	cleanupCalled bool
+	cleanupCalls  int
 }
 
-func (f *fakeImporter) ImportScoreboard(
-	_ context.Context,
+func (f *fakeImportJobs) Enqueue(
 	ownerID string,
 	imagePath string,
 	sourceFile string,
-) (domain.ImportedNodeWar, error) {
+	requestID string,
+	cleanup func(),
+) domain.ImportJob {
 	f.called = true
+	callIndex := f.enqueueCalls
+	f.enqueueCalls++
 	_, statErr := os.Stat(imagePath)
 	f.imageExists = statErr == nil
 	f.ownerID = ownerID
 	f.sourceFile = sourceFile
+	f.sourceFiles = append(f.sourceFiles, sourceFile)
+	f.requestID = requestID
+	cleanup()
+	f.cleanupCalled = true
+	f.cleanupCalls++
+	if callIndex < len(f.jobs) {
+		return f.jobs[callIndex]
+	}
+	return f.job
+}
+
+func (f *fakeImportJobs) Get(ownerID string, jobID string) (domain.ImportJob, bool) {
+	f.ownerID = ownerID
+	f.jobID = jobID
+	return f.job, f.found
+}
+
+type fakeNodeWarReader struct {
+	result     domain.NodeWarScores
+	err        error
+	listResult domain.NodeWarList
+	listErr    error
+	ownerID    string
+	nodeWarID  string
+}
+
+func (f *fakeNodeWarReader) ListNodeWars(
+	_ context.Context,
+	ownerID string,
+) (domain.NodeWarList, error) {
+	f.ownerID = ownerID
+	return f.listResult, f.listErr
+}
+
+func (f *fakeNodeWarReader) GetNodeWarScores(
+	_ context.Context,
+	ownerID string,
+	nodeWarID string,
+) (domain.NodeWarScores, error) {
+	f.ownerID = ownerID
+	f.nodeWarID = nodeWarID
 	return f.result, f.err
 }
 
@@ -242,18 +295,22 @@ func TestHealthCheck(t *testing.T) {
 	}
 }
 
-func TestImportScoreboardAuthenticatesParsesAndReturnsCreated(t *testing.T) {
+func TestImportScoreboardAuthenticatesAndReturnsAcceptedJob(t *testing.T) {
 	image := pngBytes()
-	importer := &fakeImporter{result: domain.ImportedNodeWar{
-		ID:          "war-id",
-		PlayerCount: 1,
+	submittedAt := time.Date(2026, time.August, 11, 10, 0, 0, 0, time.UTC)
+	jobs := &fakeImportJobs{job: domain.ImportJob{
+		ID:          "job-id",
+		Status:      domain.ImportJobQueued,
+		SubmittedAt: submittedAt,
 	}}
 	verifier := &fakeIdentityVerifier{userID: "user-id"}
 	app := NewWithPersistence(
 		&fakeScoreboardUseCase{},
-		importer,
+		jobs,
+		&fakeNodeWarReader{},
 		verifier,
 		1024*1024,
+		10,
 		ports.NopLogger{},
 	)
 	request := multipartRequest(t, "/v1/node-wars", "image", "../../score.png", image)
@@ -264,28 +321,165 @@ func TestImportScoreboardAuthenticatesParsesAndReturnsCreated(t *testing.T) {
 		t.Fatalf("request failed: %v", err)
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusCreated {
+	if response.StatusCode != http.StatusAccepted {
 		body, _ := io.ReadAll(response.Body)
 		t.Fatalf("status = %d, body = %s", response.StatusCode, body)
 	}
-	if verifier.token != "access-token" || importer.ownerID != "user-id" {
-		t.Fatalf("token = %q, owner = %q", verifier.token, importer.ownerID)
+	var accepted struct {
+		JobID     string                 `json:"job_id"`
+		Status    domain.ImportJobStatus `json:"status"`
+		StatusURL string                 `json:"status_url"`
 	}
-	if !importer.imageExists || importer.sourceFile != "score.png" {
-		t.Fatalf("image exists = %v, source = %q", importer.imageExists, importer.sourceFile)
+	if err := json.NewDecoder(response.Body).Decode(&accepted); err != nil {
+		t.Fatal(err)
+	}
+	if accepted.JobID != "job-id" || accepted.Status != domain.ImportJobQueued ||
+		accepted.StatusURL != "/v1/node-wars/jobs/job-id" {
+		t.Fatalf("accepted response = %+v", accepted)
+	}
+	if verifier.token != "access-token" || jobs.ownerID != "user-id" {
+		t.Fatalf("token = %q, owner = %q", verifier.token, jobs.ownerID)
+	}
+	if !jobs.imageExists || jobs.sourceFile != "score.png" || !jobs.cleanupCalled {
+		t.Fatalf(
+			"image exists = %v, source = %q, cleanup = %v",
+			jobs.imageExists,
+			jobs.sourceFile,
+			jobs.cleanupCalled,
+		)
+	}
+}
+
+func TestImportScoreboardsAcceptsAuthenticatedImageBatch(t *testing.T) {
+	submittedAt := time.Date(2026, time.August, 12, 10, 0, 0, 0, time.UTC)
+	jobs := &fakeImportJobs{jobs: []domain.ImportJob{
+		{ID: "job-one", Status: domain.ImportJobQueued, SubmittedAt: submittedAt},
+		{ID: "job-two", Status: domain.ImportJobQueued, SubmittedAt: submittedAt},
+	}}
+	app := NewWithPersistence(
+		&fakeScoreboardUseCase{},
+		jobs,
+		&fakeNodeWarReader{},
+		&fakeIdentityVerifier{userID: "user-id"},
+		1024*1024,
+		10,
+		ports.NopLogger{},
+	)
+	request := multipartFilesRequest(
+		t,
+		"/v1/node-wars",
+		"images",
+		[]string{"first.png", "second.png"},
+	)
+	request.Header.Set("Authorization", "Bearer access-token")
+
+	response, err := app.Test(request, -1)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusAccepted {
+		body, _ := io.ReadAll(response.Body)
+		t.Fatalf("status = %d, body = %s", response.StatusCode, body)
+	}
+	var accepted struct {
+		Jobs  []acceptedImportJob `json:"jobs"`
+		Count int                 `json:"count"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&accepted); err != nil {
+		t.Fatal(err)
+	}
+	if accepted.Count != 2 || len(accepted.Jobs) != 2 ||
+		accepted.Jobs[0].JobID != "job-one" ||
+		accepted.Jobs[1].JobID != "job-two" {
+		t.Fatalf("accepted batch = %+v", accepted)
+	}
+	if jobs.enqueueCalls != 2 || jobs.cleanupCalls != 2 ||
+		strings.Join(jobs.sourceFiles, ",") != "first.png,second.png" {
+		t.Fatalf(
+			"enqueue calls = %d, cleanup calls = %d, sources = %v",
+			jobs.enqueueCalls,
+			jobs.cleanupCalls,
+			jobs.sourceFiles,
+		)
+	}
+}
+
+func TestImportScoreboardsRejectsBatchWithoutAuthentication(t *testing.T) {
+	jobs := &fakeImportJobs{}
+	app := NewWithPersistence(
+		&fakeScoreboardUseCase{},
+		jobs,
+		&fakeNodeWarReader{},
+		&fakeIdentityVerifier{},
+		1024*1024,
+		10,
+		ports.NopLogger{},
+	)
+	request := multipartFilesRequest(
+		t,
+		"/v1/node-wars",
+		"images",
+		[]string{"first.png", "second.png"},
+	)
+
+	response, err := app.Test(request, -1)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d", response.StatusCode, http.StatusBadRequest)
+	}
+	if jobs.called {
+		t.Fatal("anonymous batch queued import jobs")
+	}
+}
+
+func TestImportScoreboardsEnforcesBatchLimit(t *testing.T) {
+	jobs := &fakeImportJobs{}
+	app := NewWithPersistence(
+		&fakeScoreboardUseCase{},
+		jobs,
+		&fakeNodeWarReader{},
+		&fakeIdentityVerifier{userID: "user-id"},
+		1024*1024,
+		1,
+		ports.NopLogger{},
+	)
+	request := multipartFilesRequest(
+		t,
+		"/v1/node-wars",
+		"images",
+		[]string{"first.png", "second.png"},
+	)
+	request.Header.Set("Authorization", "Bearer access-token")
+
+	response, err := app.Test(request, -1)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d", response.StatusCode, http.StatusBadRequest)
+	}
+	if jobs.called {
+		t.Fatal("over-limit batch queued import jobs")
 	}
 }
 
 func TestImportScoreboardWithoutAuthenticationParsesWithoutSaving(t *testing.T) {
 	expected := []byte(`{"date":"2026-07-25","result":"WIN","rows":[]}`)
 	parser := &fakeScoreboardUseCase{result: expected}
-	importer := &fakeImporter{}
+	jobs := &fakeImportJobs{}
 	verifier := &fakeIdentityVerifier{}
 	app := NewWithPersistence(
 		parser,
-		importer,
+		jobs,
+		&fakeNodeWarReader{},
 		verifier,
 		1024*1024,
+		10,
 		ports.NopLogger{},
 	)
 	request := multipartRequest(t, "/v1/node-wars", "image", "score.png", pngBytes())
@@ -306,8 +500,8 @@ func TestImportScoreboardWithoutAuthenticationParsesWithoutSaving(t *testing.T) 
 	if !bytes.Equal(body, expected) {
 		t.Fatalf("body = %s, want %s", body, expected)
 	}
-	if importer.called {
-		t.Fatal("importer was called for an anonymous request")
+	if jobs.called {
+		t.Fatal("import job was queued for an anonymous request")
 	}
 	if verifier.token != "" {
 		t.Fatalf("identity verifier received token %q", verifier.token)
@@ -315,14 +509,15 @@ func TestImportScoreboardWithoutAuthenticationParsesWithoutSaving(t *testing.T) 
 }
 
 func TestImportScoreboardRejectsMalformedAuthorization(t *testing.T) {
-	parser := &fakeScoreboardUseCase{}
-	importer := &fakeImporter{}
+	jobs := &fakeImportJobs{}
 	verifier := &fakeIdentityVerifier{}
 	app := NewWithPersistence(
-		parser,
-		importer,
+		&fakeScoreboardUseCase{},
+		jobs,
+		&fakeNodeWarReader{},
 		verifier,
 		1024*1024,
+		10,
 		ports.NopLogger{},
 	)
 	request := httptest.NewRequest(http.MethodPost, "/v1/node-wars", nil)
@@ -336,8 +531,161 @@ func TestImportScoreboardRejectsMalformedAuthorization(t *testing.T) {
 	if response.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want %d", response.StatusCode, http.StatusUnauthorized)
 	}
-	if importer.called {
-		t.Fatal("importer was called with malformed authorization")
+	if jobs.called {
+		t.Fatal("import job was queued with malformed authorization")
+	}
+}
+
+func TestGetImportJobReturnsOwnerScopedStatus(t *testing.T) {
+	completedAt := time.Date(2026, time.August, 11, 10, 5, 0, 0, time.UTC)
+	result := domain.ImportedNodeWar{ID: "war-id", PlayerCount: 15}
+	jobs := &fakeImportJobs{
+		found: true,
+		job: domain.ImportJob{
+			ID:         "job-id",
+			Status:     domain.ImportJobCompleted,
+			FinishedAt: &completedAt,
+			Result:     &result,
+		},
+	}
+	app := NewWithPersistence(
+		&fakeScoreboardUseCase{},
+		jobs,
+		&fakeNodeWarReader{},
+		&fakeIdentityVerifier{userID: "user-id"},
+		1024*1024,
+		10,
+		ports.NopLogger{},
+	)
+	request := httptest.NewRequest(http.MethodGet, "/v1/node-wars/jobs/job-id", nil)
+	request.Header.Set("Authorization", "Bearer access-token")
+
+	response, err := app.Test(request, -1)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(response.Body)
+		t.Fatalf("status = %d, body = %s", response.StatusCode, body)
+	}
+	var job domain.ImportJob
+	if err := json.NewDecoder(response.Body).Decode(&job); err != nil {
+		t.Fatal(err)
+	}
+	if job.Status != domain.ImportJobCompleted || job.Result == nil ||
+		job.Result.ID != "war-id" {
+		t.Fatalf("job = %+v", job)
+	}
+	if jobs.ownerID != "user-id" || jobs.jobID != "job-id" {
+		t.Fatalf("owner = %q, job = %q", jobs.ownerID, jobs.jobID)
+	}
+}
+
+func TestGetImportJobReturnsNotFoundForUnknownOrUnownedJob(t *testing.T) {
+	app := NewWithPersistence(
+		&fakeScoreboardUseCase{},
+		&fakeImportJobs{},
+		&fakeNodeWarReader{},
+		&fakeIdentityVerifier{userID: "user-id"},
+		1024*1024,
+		10,
+		ports.NopLogger{},
+	)
+	request := httptest.NewRequest(http.MethodGet, "/v1/node-wars/jobs/other-job", nil)
+	request.Header.Set("Authorization", "Bearer access-token")
+
+	response, err := app.Test(request, -1)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d, want %d", response.StatusCode, http.StatusNotFound)
+	}
+}
+
+func TestGetNodeWarScoresReturnsOwnedPlayers(t *testing.T) {
+	reader := &fakeNodeWarReader{result: domain.NodeWarScores{
+		ID:      "war-id",
+		Players: []domain.NodeWarPlayerScore{{FamilyName: "นักรบไทย"}},
+	}}
+	app := NewWithPersistence(
+		&fakeScoreboardUseCase{},
+		&fakeImportJobs{},
+		reader,
+		&fakeIdentityVerifier{userID: "user-id"},
+		1024*1024,
+		10,
+		ports.NopLogger{},
+	)
+	request := httptest.NewRequest(http.MethodGet, "/v1/node-wars/war-id", nil)
+	request.Header.Set("Authorization", "Bearer access-token")
+
+	response, err := app.Test(request, -1)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(response.Body)
+		t.Fatalf("status = %d, body = %s", response.StatusCode, body)
+	}
+	var scores domain.NodeWarScores
+	if err := json.NewDecoder(response.Body).Decode(&scores); err != nil {
+		t.Fatal(err)
+	}
+	if len(scores.Players) != 1 || scores.Players[0].FamilyName != "นักรบไทย" {
+		t.Fatalf("scores = %+v", scores)
+	}
+	if reader.ownerID != "user-id" || reader.nodeWarID != "war-id" {
+		t.Fatalf("owner = %q, node war = %q", reader.ownerID, reader.nodeWarID)
+	}
+}
+
+func TestListNodeWarsReturnsAuthenticatedUsersUploads(t *testing.T) {
+	warDate := "2026-08-10"
+	result := "WIN"
+	reader := &fakeNodeWarReader{listResult: domain.NodeWarList{
+		NodeWars: []domain.NodeWarSummary{{
+			ID:          "war-id",
+			WarDate:     &warDate,
+			Result:      &result,
+			PlayerCount: 15,
+		}},
+		Count: 1,
+	}}
+	app := NewWithPersistence(
+		&fakeScoreboardUseCase{},
+		&fakeImportJobs{},
+		reader,
+		&fakeIdentityVerifier{userID: "user-id"},
+		1024*1024,
+		10,
+		ports.NopLogger{},
+	)
+	request := httptest.NewRequest(http.MethodGet, "/v1/node-wars", nil)
+	request.Header.Set("Authorization", "Bearer access-token")
+
+	response, err := app.Test(request, -1)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(response.Body)
+		t.Fatalf("status = %d, body = %s", response.StatusCode, body)
+	}
+	var list domain.NodeWarList
+	if err := json.NewDecoder(response.Body).Decode(&list); err != nil {
+		t.Fatal(err)
+	}
+	if list.Count != 1 || len(list.NodeWars) != 1 ||
+		list.NodeWars[0].ID != "war-id" {
+		t.Fatalf("node war list = %+v", list)
+	}
+	if reader.ownerID != "user-id" {
+		t.Fatalf("owner = %q", reader.ownerID)
 	}
 }
 
@@ -364,6 +712,34 @@ func multipartRequest(
 	}
 
 	request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body.String()))
+	request.Header.Set("Content-Type", writer.FormDataContentType())
+	return request
+}
+
+func multipartFilesRequest(
+	t *testing.T,
+	path string,
+	fieldName string,
+	filenames []string,
+) *http.Request {
+	t.Helper()
+
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	for _, filename := range filenames {
+		part, err := writer.CreateFormFile(fieldName, filename)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := part.Write(pngBytes()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	request := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body.Bytes()))
 	request.Header.Set("Content-Type", writer.FormDataContentType())
 	return request
 }

@@ -14,6 +14,7 @@ type Importer struct {
 	repository ports.NodeWarRepository
 	timeout    time.Duration
 	logger     ports.Logger
+	archiver   ports.ParseFailureArchiver
 }
 
 var _ ports.ScoreboardImportUseCase = (*Importer)(nil)
@@ -23,15 +24,20 @@ func NewImporter(
 	repository ports.NodeWarRepository,
 	timeout time.Duration,
 	logger ports.Logger,
+	archiver ports.ParseFailureArchiver,
 ) *Importer {
 	if logger == nil {
 		logger = ports.NopLogger{}
+	}
+	if archiver == nil {
+		archiver = ports.NopParseFailureArchiver{}
 	}
 	return &Importer{
 		ocr:        ocr,
 		repository: repository,
 		timeout:    timeout,
 		logger:     logger,
+		archiver:   archiver,
 	}
 }
 
@@ -53,6 +59,7 @@ func (s *Importer) ImportScoreboard(
 	)
 	raw, err := s.ocr.ExtractScoreboard(ocrContext, imagePath)
 	if err != nil {
+		archiveParseFailure(ctx, s.archiver, s.logger, imagePath, "ocr", nil, err)
 		s.logger.Errorw(
 			"scoreboard OCR failed",
 			"request_id", requestID,
@@ -74,6 +81,15 @@ func (s *Importer) ImportScoreboard(
 	s.logger.Infow("scoreboard normalization started", "request_id", requestID)
 	war, err := domain.NormalizeScoreboard(raw, sourceFile)
 	if err != nil {
+		archiveParseFailure(
+			ctx,
+			s.archiver,
+			s.logger,
+			imagePath,
+			"normalization",
+			raw,
+			err,
+		)
 		s.logger.Errorw(
 			"scoreboard normalization failed",
 			"request_id", requestID,

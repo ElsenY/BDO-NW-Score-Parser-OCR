@@ -29,10 +29,19 @@ parser = argparse.ArgumentParser()
 parser.add_argument("input", type=Path)
 parser.add_argument("--output", type=Path)
 parser.add_argument("--class-icons")
+parser.add_argument("--lang")
+parser.add_argument("--cell-recognition-model")
+parser.add_argument("--family-recognition-model")
 args = parser.parse_args()
 args.output.mkdir(exist_ok=True)
 (args.output / f"{args.input.stem}.json").write_text(
-    json.dumps({"source": str(args.input), "rows": []}),
+    json.dumps({
+        "source": str(args.input),
+        "lang": args.lang,
+        "cell_model": args.cell_recognition_model,
+        "family_model": args.family_recognition_model,
+        "rows": [],
+    }),
     encoding="utf-8",
 )
 `
@@ -45,7 +54,16 @@ args.output.mkdir(exist_ok=True)
 		t.Fatal(err)
 	}
 
-	runner := New(python, scriptPath, directory, 1, ports.NopLogger{})
+	runner := New(
+		python,
+		scriptPath,
+		directory,
+		"th",
+		"PP-OCRv6_medium_rec",
+		"th_PP-OCRv5_mobile_rec",
+		1,
+		ports.NopLogger{},
+	)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -55,14 +73,26 @@ args.output.mkdir(exist_ok=True)
 	}
 
 	var payload struct {
-		Source string `json:"source"`
-		Rows   []any  `json:"rows"`
+		Source      string `json:"source"`
+		Language    string `json:"lang"`
+		CellModel   string `json:"cell_model"`
+		FamilyModel string `json:"family_model"`
+		Rows        []any  `json:"rows"`
 	}
 	if err := json.Unmarshal(result, &payload); err != nil {
 		t.Fatalf("invalid JSON: %v", err)
 	}
 	if payload.Source != "scoreboard.png" {
 		t.Fatalf("source = %q, want %q", payload.Source, "scoreboard.png")
+	}
+	if payload.Language != "th" {
+		t.Fatalf("language = %q, want %q", payload.Language, "th")
+	}
+	if payload.CellModel != "PP-OCRv6_medium_rec" {
+		t.Fatalf("cell model = %q", payload.CellModel)
+	}
+	if payload.FamilyModel != "th_PP-OCRv5_mobile_rec" {
+		t.Fatalf("family model = %q", payload.FamilyModel)
 	}
 	if payload.Rows == nil {
 		t.Fatal("rows should be present")

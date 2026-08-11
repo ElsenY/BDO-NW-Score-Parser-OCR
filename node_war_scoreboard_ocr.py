@@ -16,6 +16,7 @@ import argparse
 import csv
 import json
 import re
+import unicodedata
 from dataclasses import asdict, dataclass
 from datetime import date as calendar_date
 from difflib import SequenceMatcher
@@ -26,7 +27,10 @@ from typing import Any, Iterable, Sequence
 
 IMAGE_SUFFIXES = {".bmp", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}
 DEFAULT_CLASS_ICON_DIR = Path(__file__).resolve().parent / "assets" / "class_icons"
-PARSER_VERSION = "1.0.0"
+PARSER_VERSION = "1.2.0"
+DEFAULT_OCR_LANGUAGE = "en"
+DEFAULT_CELL_RECOGNITION_MODEL = "PP-OCRv6_medium_rec"
+DEFAULT_FAMILY_RECOGNITION_MODEL = "th_PP-OCRv5_mobile_rec"
 
 # Numeric/time column centers measured as fractions of the screenshot width.
 # The separate class column is an icon and is not recognized by this OCR script.
@@ -81,6 +85,10 @@ CLASS_CENTER_FROM_FAMILY_RIGHT_RATIO = 0.052
 SPECIALIZATION_OFFSET_RATIO = 0.0288
 CLASS_MATCH_MIN_SCORE = 0.73
 CLASS_MATCH_MIN_MARGIN = 0.035
+FAMILY_RECHECK_MIN_SCORE = 0.55
+FAMILY_CORRECTION_MIN_AGREEMENT = 3
+FAMILY_CORRECTION_MIN_AVERAGE_SCORE = 0.70
+FAMILY_CORRECTION_MIN_SIMILARITY = 0.60
 
 
 @dataclass(frozen=True)
@@ -139,7 +147,28 @@ def parse_args() -> argparse.Namespace:
         help="Output directory for CSV, JSON, and annotated images.",
     )
     parser.add_argument("--anchor", default="NODE WAR RESULT", help="Anchor text.")
-    parser.add_argument("--lang", default="en", help="PaddleOCR language model.")
+    parser.add_argument(
+        "--lang",
+        default=DEFAULT_OCR_LANGUAGE,
+        help=(
+            "PaddleOCR language model for table structure and statistics."
+        ),
+    )
+
+    parser.add_argument(
+        "--cell-recognition-model",
+        default=DEFAULT_CELL_RECOGNITION_MODEL,
+        help=(
+            "Text-recognition model used for suspicious statistic cells."
+        ),
+    )
+    parser.add_argument(
+        "--family-recognition-model",
+        default=DEFAULT_FAMILY_RECOGNITION_MODEL,
+        help=(
+            "Thai/English text-recognition model used for family names."
+        ),
+    )
     parser.add_argument("--device", default="cpu", help="PaddleOCR device, e.g. cpu or gpu:0.")
     parser.add_argument(
         "--min-confidence",
@@ -223,7 +252,12 @@ def detections_from_result(result: Any, min_confidence: float) -> list[Detection
 
 
 def normalized(text: str) -> str:
-    return "".join(character for character in text.upper() if character.isalnum())
+    value = unicodedata.normalize("NFC", text.upper())
+    return "".join(
+        character
+        for character in value
+        if unicodedata.category(character)[0] in {"L", "M", "N"}
+    )
 
 
 def text_similarity(left: str, right: str) -> float:
@@ -383,7 +417,7 @@ def keep_regular_rows(
 
 def extract_scoreboard(
     detections: Sequence[Detection], image_size: tuple[int, int], anchor_text: str
-) -> tuple[Detection, tuple[int, int, int, int], float, list[ScoreboardRow]]:
+) -> tuple[Detection, tuple[int, int, int, int], float, float, list[ScoreboardRow]]:
     width, height = image_size
     anchor = find_text(detections, anchor_text, threshold=0.72)
     if anchor is None:
@@ -418,7 +452,22 @@ def extract_scoreboard(
         and text_similarity(detection.text, "Family Name") < 0.65
         and any(character.isalpha() for character in detection.text)
     ]
-    row_clusters = cluster_by_y(family_candidates, tolerance=max(4.0, height * 0.011))
+    time_survived_x = width * COLUMN_X_RATIOS[-1]
+    time_candidates = [
+        detection
+        for detection in detections
+        if detection.center_y > header_y + anchor_height * 0.45
+        and abs(detection.center_x - time_survived_x) <= width * 0.027
+        and normalize_cell_prediction(detection.text, "time_survived") is not None
+    ]
+    # Time-survived values anchor rows whose Thai family names are not present
+    # in the English full-table OCR dictionary. The dedicated family crop pass
+    # fills those initially blank names afterward.
+    row_anchor_candidates = [*family_candidates, *time_candidates]
+    row_clusters = cluster_by_y(
+        row_anchor_candidates,
+        tolerance=max(4.0, height * 0.011),
+    )
     row_centers = [median(item.center_y for item in cluster) for cluster in row_clusters]
     row_gaps = [
         later - earlier
@@ -433,7 +482,13 @@ def extract_scoreboard(
     expected_centers = [width * ratio for ratio in COLUMN_X_RATIOS]
     for cluster in row_clusters:
         row_y = median(item.center_y for item in cluster)
-        family_name = join_horizontal(cluster)
+        family_cluster = [
+            detection
+            for detection in cluster
+            if detection.center_x <= family_right
+            and any(character.isalpha() for character in detection.text)
+        ]
+        family_name = join_horizontal(family_cluster) if family_cluster else ""
         cells: dict[str, str] = {CLASS_COLUMN_NAME: ""}
         for name, expected_x in zip(COLUMN_NAMES, expected_centers):
             match = choose_cell_detection(
@@ -442,7 +497,7 @@ def extract_scoreboard(
             cells[name] = match.text if match else ""
         rows.append(ScoreboardRow(family_name=family_name, cells=cells, y=round(row_y)))
 
-    return anchor, table_box, class_center_x, rows
+    return anchor, table_box, family_right, class_center_x, rows
 
 
 def normalize_icon_mask(mask: Any, size: int = 64, content_size: int = 52) -> Any:
@@ -608,6 +663,123 @@ def recognize_row_classes(
     return matched, ambiguous
 
 
+def normalize_family_prediction(text: str) -> str | None:
+    value = unicodedata.normalize("NFC", re.sub(r"\s+", "", text.strip()))
+    if not 2 <= len(value) <= 40:
+        return None
+    if not all(
+        character == "_"
+        or unicodedata.category(character)[0] in {"L", "M", "N"}
+        for character in value
+    ):
+        return None
+    return value
+
+
+def choose_family_name_candidate(
+    original: str,
+    candidates: dict[str, list[float]],
+) -> tuple[str, str]:
+    """Choose a conservative family-name verification result."""
+    if not candidates:
+        return original, "ambiguous"
+
+    # Prefer a reliable verification of the original over a higher-frequency
+    # disagreement from the other language model.
+    for candidate, scores in candidates.items():
+        if normalized(candidate) != normalized(original):
+            continue
+        if len(scores) >= 2 or max(scores) >= 0.96:
+            return original, "verified"
+
+    candidate, scores = max(
+        candidates.items(),
+        key=lambda item: (len(item[1]), sum(item[1]) / len(item[1])),
+    )
+    if len(scores) < 2 and max(scores) < 0.96:
+        return original, "ambiguous"
+    average_score = sum(scores) / len(scores)
+    if not original:
+        if (
+            len(scores) >= FAMILY_CORRECTION_MIN_AGREEMENT
+            and average_score >= FAMILY_CORRECTION_MIN_AVERAGE_SCORE
+        ):
+            return candidate, "corrected"
+        return original, "ambiguous"
+    if (
+        len(scores) < FAMILY_CORRECTION_MIN_AGREEMENT
+        or average_score < FAMILY_CORRECTION_MIN_AVERAGE_SCORE
+        or text_similarity(candidate, original) < FAMILY_CORRECTION_MIN_SIMILARITY
+    ):
+        return original, "ambiguous"
+    return candidate, "corrected"
+
+
+def recheck_family_names(
+    image: Any,
+    rows: Sequence[ScoreboardRow],
+    family_right: float,
+    recognizers: Sequence[Any],
+) -> dict[str, int]:
+    """Verify every family name using enhanced crops of the name column."""
+    import numpy as np
+    from PIL import Image
+
+    width, height = image.size
+    crop_right = min(width, max(1, round(family_right)))
+    half_height = max(9, round(height * 0.014))
+    scale = 4
+    variants: list[Any] = []
+    row_keys: list[int] = []
+
+    for row_index, row in enumerate(rows):
+        crop_box = (
+            0,
+            max(0, row.y - half_height),
+            crop_right,
+            min(height, row.y + half_height),
+        )
+        crop = image.crop(crop_box).convert("RGB")
+        enlarged = crop.resize(
+            (crop.width * scale, crop.height * scale),
+            Image.Resampling.BICUBIC,
+        )
+        variants.append(np.asarray(enlarged))
+        row_keys.append(row_index)
+
+        grayscale = np.asarray(crop.convert("L"))
+        for threshold in CELL_THRESHOLDS:
+            binary = np.where(grayscale > threshold, 0, 255).astype("uint8")
+            processed = Image.fromarray(binary).resize(
+                (binary.shape[1] * scale, binary.shape[0] * scale),
+                Image.Resampling.NEAREST,
+            )
+            variants.append(np.asarray(processed.convert("RGB")))
+            row_keys.append(row_index)
+
+    predictions: dict[int, dict[str, list[float]]] = {}
+    for recognizer in recognizers:
+        results = recognizer.predict(variants, batch_size=min(64, len(variants)))
+        for row_index, result in zip(row_keys, results):
+            data = result.json
+            page = data.get("res", data)
+            value = normalize_family_prediction(str(page.get("rec_text", "")))
+            score = float(page.get("rec_score", 0.0))
+            if value is None or score < FAMILY_RECHECK_MIN_SCORE:
+                continue
+            predictions.setdefault(row_index, {}).setdefault(value, []).append(score)
+
+    summary = {"verified": 0, "corrected": 0, "ambiguous": 0}
+    for row_index, row in enumerate(rows):
+        value, status = choose_family_name_candidate(
+            row.family_name,
+            predictions.get(row_index, {}),
+        )
+        row.family_name = value
+        summary[status] += 1
+    return summary
+
+
 def normalize_cell_prediction(text: str, column_name: str) -> str | None:
     """Normalize common OCR substitutions and validate a cell prediction."""
     value = text.strip().upper().replace(" ", "").replace("O", "0")
@@ -619,12 +791,47 @@ def normalize_cell_prediction(text: str, column_name: str) -> str | None:
     return value if METRIC_TEXT_RE.fullmatch(value) else None
 
 
+def cell_needs_fallback(value: str, column_name: str) -> bool:
+    """Return whether a cell needs an enhanced-crop recognition pass."""
+    return (
+        not value
+        or column_name in GHOST_PRONE_COLUMNS
+        or normalize_cell_prediction(value, column_name) is None
+    )
+
+
+def normalize_and_find_invalid_cells(
+    rows: Sequence[ScoreboardRow],
+) -> list[tuple[int, str, str]]:
+    """Normalize valid cells and report malformed nonblank OCR values."""
+    invalid: list[tuple[int, str, str]] = []
+    for row_index, row in enumerate(rows):
+        for column_name in COLUMN_NAMES:
+            current = row.cells[column_name]
+            if not current:
+                continue
+            normalized_value = normalize_cell_prediction(current, column_name)
+            if normalized_value is None:
+                invalid.append((row_index, column_name, current))
+                continue
+            row.cells[column_name] = normalized_value
+    return invalid
+
+
+def invalid_cells_message(invalid: Sequence[tuple[int, str, str]]) -> str:
+    details = ", ".join(
+        f"rows[{row_index}].{column_name}={value!r}"
+        for row_index, column_name, value in invalid
+    )
+    return f"invalid OCR cell value(s): {details}"
+
+
 def fill_missing_cells(
     image: Any,
     rows: Sequence[ScoreboardRow],
     recognizer: Any,
 ) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
-    """Fill blank cells and correct ghost-prone cells from enhanced crops.
+    """Fill blank cells and correct suspicious cells from enhanced crops.
 
     The scoreboard panel is translucent. A normal crop makes the recognition
     model read names from the table behind it, so several brightness thresholds
@@ -644,7 +851,7 @@ def fill_missing_cells(
 
     for row_index, row in enumerate(rows):
         for column_name, ratio in zip(COLUMN_NAMES, COLUMN_X_RATIOS):
-            if row.cells[column_name] and column_name not in GHOST_PRONE_COLUMNS:
+            if not cell_needs_fallback(row.cells[column_name], column_name):
                 continue
             center_x = round(width * ratio)
             crop_box = (
@@ -727,6 +934,7 @@ def write_json(
     rows: Sequence[ScoreboardRow],
     image_size: tuple[int, int],
     class_recognition: dict[str, int] | None,
+    family_recognition: dict[str, int] | None,
     warnings: Sequence[str],
 ) -> None:
     payload = {
@@ -751,6 +959,8 @@ def write_json(
     }
     if class_recognition is not None:
         payload["class_recognition"] = class_recognition
+    if family_recognition is not None:
+        payload["family_recognition"] = family_recognition
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
@@ -818,9 +1028,14 @@ def main() -> int:
         use_textline_orientation=False,
     )
     cell_recognizer = None
+    family_recognizer = None
     if not args.no_cell_fallback:
         cell_recognizer = TextRecognition(
-            model_name="PP-OCRv6_medium_rec",
+            model_name=args.cell_recognition_model,
+            device=args.device,
+        )
+        family_recognizer = TextRecognition(
+            model_name=args.family_recognition_model,
             device=args.device,
         )
     class_templates: dict[str, Any] = {}
@@ -841,18 +1056,30 @@ def main() -> int:
             with Image.open(source) as source_image:
                 image = source_image.convert("RGB")
             image_size = image.size
-            anchor, table_box, class_center_x, rows = extract_scoreboard(
+            anchor, table_box, family_right, class_center_x, rows = extract_scoreboard(
                 detections, image_size, args.anchor
             )
             metadata = extract_metadata(detections, anchor)
             filled: list[tuple[int, str]] = []
             corrected: list[tuple[int, str]] = []
             class_recognition: dict[str, int] | None = None
+            family_recognition: dict[str, int] | None = None
             if cell_recognizer is not None:
                 filled, corrected = fill_missing_cells(image, rows, cell_recognizer)
                 print(
                     f"Filled {len(filled)} blank cell(s); corrected "
-                    f"{len(corrected)} ghost-overlapped cell(s)."
+                    f"{len(corrected)} suspicious cell(s)."
+                )
+                family_recognition = recheck_family_names(
+                    image,
+                    rows,
+                    family_right,
+                    (cell_recognizer, family_recognizer),
+                )
+                print(
+                    f"Family names: {family_recognition['verified']} verified; "
+                    f"{family_recognition['corrected']} corrected; "
+                    f"{family_recognition['ambiguous']} ambiguous."
                 )
             if class_templates:
                 matched, ambiguous = recognize_row_classes(
@@ -874,6 +1101,12 @@ def main() -> int:
                 warnings.append("result_not_detected")
             if class_recognition and class_recognition["ambiguous"] > 0:
                 warnings.append("ambiguous_class_icons")
+            if family_recognition and family_recognition["ambiguous"] > 0:
+                warnings.append("ambiguous_family_names")
+
+            invalid_cells = normalize_and_find_invalid_cells(rows)
+            if invalid_cells:
+                warnings.append("invalid_numeric_cells")
 
             stem = source.stem
             write_csv(args.output / f"{stem}.csv", metadata, rows)
@@ -886,6 +1119,7 @@ def main() -> int:
                 rows,
                 image_size,
                 class_recognition,
+                family_recognition,
                 warnings,
             )
             write_annotated_image(
@@ -895,6 +1129,8 @@ def main() -> int:
                 table_box,
                 rows,
             )
+            if invalid_cells:
+                raise ValueError(invalid_cells_message(invalid_cells))
             print_rows(source, metadata, rows)
         except Exception as error:  # Continue processing other screenshots.
             failures += 1

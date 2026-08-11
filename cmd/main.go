@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"bdo-node-war-score-parser/internal/adapters/inbound/httpapi"
+	"bdo-node-war-score-parser/internal/adapters/outbound/failurearchive"
 	"bdo-node-war-score-parser/internal/adapters/outbound/postgres"
 	"bdo-node-war-score-parser/internal/adapters/outbound/pythonocr"
 	"bdo-node-war-score-parser/internal/adapters/outbound/supabaseauth"
@@ -56,26 +57,47 @@ func run(logger ports.Logger) error {
 	if err != nil {
 		return err
 	}
+	failedArchive, err := failurearchive.New(cfg.FailedOutputPath)
+	if err != nil {
+		return err
+	}
 
 	ocrEngine := pythonocr.New(
 		cfg.PythonBin,
 		cfg.ScriptPath,
 		cfg.ClassIconsPath,
+		cfg.OCRLanguage,
+		cfg.OCRCellRecognitionModel,
+		cfg.OCRFamilyRecognitionModel,
 		cfg.OCRConcurrency,
 		logger,
 	)
-	parseScoreboard := services.NewScoreboard(ocrEngine, cfg.OCRTimeout, logger)
+	parseScoreboard := services.NewScoreboard(
+		ocrEngine,
+		cfg.OCRTimeout,
+		logger,
+		failedArchive,
+	)
 	importScoreboard := services.NewImporter(
 		ocrEngine,
 		repository,
 		cfg.OCRTimeout,
 		logger,
+		failedArchive,
 	)
+	importJobs := services.NewImportJobs(
+		importScoreboard,
+		cfg.ImportJobRetention,
+		logger,
+	)
+	nodeWarReader := services.NewNodeWarReader(repository)
 	app := httpapi.NewWithPersistence(
 		parseScoreboard,
-		importScoreboard,
+		importJobs,
+		nodeWarReader,
 		identityVerifier,
 		cfg.MaxUploadBytes,
+		cfg.MaxBatchImages,
 		logger,
 	)
 
@@ -84,6 +106,12 @@ func run(logger ports.Logger) error {
 		"address", cfg.Address,
 		"ocr_timeout", cfg.OCRTimeout,
 		"ocr_concurrency", cfg.OCRConcurrency,
+		"max_batch_images", cfg.MaxBatchImages,
+		"ocr_language", cfg.OCRLanguage,
+		"ocr_cell_recognition_model", cfg.OCRCellRecognitionModel,
+		"ocr_family_recognition_model", cfg.OCRFamilyRecognitionModel,
+		"import_job_retention", cfg.ImportJobRetention,
+		"failed_output_dir", cfg.FailedOutputPath,
 	)
 	return app.Listen(cfg.Address)
 }

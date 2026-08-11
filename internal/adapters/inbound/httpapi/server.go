@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"mime/multipart"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,31 +22,43 @@ func New(
 	maxUploadBytes int64,
 	logger ports.Logger,
 ) *fiber.App {
-	return newApp(parser, nil, nil, maxUploadBytes, logger)
+	return newApp(parser, nil, nil, nil, maxUploadBytes, 1, logger)
 }
 
 func NewWithPersistence(
 	parser ports.ScoreboardUseCase,
-	importer ports.ScoreboardImportUseCase,
+	importJobs ports.ScoreboardImportJobUseCase,
+	nodeWarReader ports.NodeWarReadUseCase,
 	identityVerifier ports.IdentityVerifier,
 	maxUploadBytes int64,
+	maxBatchImages int,
 	logger ports.Logger,
 ) *fiber.App {
-	return newApp(parser, importer, identityVerifier, maxUploadBytes, logger)
+	return newApp(
+		parser,
+		importJobs,
+		nodeWarReader,
+		identityVerifier,
+		maxUploadBytes,
+		maxBatchImages,
+		logger,
+	)
 }
 
 func newApp(
 	parser ports.ScoreboardUseCase,
-	importer ports.ScoreboardImportUseCase,
+	importJobs ports.ScoreboardImportJobUseCase,
+	nodeWarReader ports.NodeWarReadUseCase,
 	identityVerifier ports.IdentityVerifier,
 	maxUploadBytes int64,
+	maxBatchImages int,
 	logger ports.Logger,
 ) *fiber.App {
 	if logger == nil {
 		logger = ports.NopLogger{}
 	}
-	// Leave room for multipart headers while enforcing the exact file limit
-	// again while streaming the uploaded image to disk.
+	// Leave room for multipart headers while MAX_UPLOAD_MB caps the combined
+	// request body. Each image is checked again while it is streamed to disk.
 	bodyLimit := maxUploadBytes + 1024*1024
 	if bodyLimit > int64(^uint(0)>>1) {
 		bodyLimit = int64(^uint(0) >> 1)
@@ -71,20 +84,59 @@ func newApp(
 		return c.JSON(fiber.Map{"status": "ok"})
 	})
 	app.Post("/v1/parse", parseScoreboardHandler(parser, maxUploadBytes, logger))
-	if importer != nil && identityVerifier != nil {
+	if importJobs != nil && nodeWarReader != nil && identityVerifier != nil {
 		app.Post(
 			"/v1/node-wars",
 			importScoreboardHandler(
 				parser,
-				importer,
+				importJobs,
 				identityVerifier,
 				maxUploadBytes,
+				maxBatchImages,
 				logger,
 			),
+		)
+		app.Get(
+			"/v1/node-wars",
+			listNodeWarsHandler(nodeWarReader, identityVerifier, logger),
+		)
+		app.Get(
+			"/v1/node-wars/jobs/:jobID",
+			importJobHandler(importJobs, identityVerifier, logger),
+		)
+		app.Get(
+			"/v1/node-wars/:nodeWarID",
+			nodeWarScoresHandler(nodeWarReader, identityVerifier, logger),
 		)
 	}
 
 	return app
+}
+
+func listNodeWarsHandler(
+	reader ports.NodeWarReadUseCase,
+	identityVerifier ports.IdentityVerifier,
+	logger ports.Logger,
+) fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		ownerID, err := authenticatedOwner(c, identityVerifier, logger)
+		if err != nil {
+			return err
+		}
+		nodeWars, err := reader.ListNodeWars(c.UserContext(), ownerID)
+		if err != nil {
+			logger.Errorw(
+				"node war list read failed",
+				"request_id", requestID(c),
+				"error", err,
+			)
+			return fiber.NewError(
+				fiber.StatusInternalServerError,
+				"could not list node wars",
+			)
+		}
+		return c.JSON(nodeWars)
+	}
 }
 
 func parseScoreboardHandler(
@@ -144,9 +196,10 @@ func parseScoreboardHandler(
 
 func importScoreboardHandler(
 	parser ports.ScoreboardUseCase,
-	importer ports.ScoreboardImportUseCase,
+	importJobs ports.ScoreboardImportJobUseCase,
 	identityVerifier ports.IdentityVerifier,
 	maxUploadBytes int64,
+	maxBatchImages int,
 	logger ports.Logger,
 ) fiber.Handler {
 	parseOnly := parseScoreboardHandler(parser, maxUploadBytes, logger)
@@ -161,84 +214,179 @@ func importScoreboardHandler(
 			return parseOnly(c)
 		}
 
-		accessToken, ok := bearerToken(authorization)
-		if !ok {
-			logger.Warnw(
-				"malformed authorization header",
-				"request_id", requestID(c),
-			)
-			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
-				"error": "a valid bearer access token is required",
-			})
-		}
-		authStartedAt := time.Now()
-		logger.Infow(
-			"access token verification started",
-			"request_id", requestID(c),
-		)
-		ownerID, err := identityVerifier.VerifyAccessToken(c.UserContext(), accessToken)
+		ownerID, err := authenticatedOwner(c, identityVerifier, logger)
 		if err != nil {
-			if errors.Is(err, ports.ErrUnauthenticated) {
-				logger.Warnw(
-					"access token rejected",
-					"request_id", requestID(c),
-					"duration_ms", time.Since(authStartedAt).Milliseconds(),
-				)
-				return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
-					"error": "the access token is invalid or expired",
-				})
-			}
-			logger.Errorw(
-				"access token verification failed",
-				"request_id", requestID(c),
-				"duration_ms", time.Since(authStartedAt).Milliseconds(),
-				"error", err,
-			)
-			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
-				"error": "authentication service is unavailable",
-			})
+			return err
 		}
-		logger.Infow(
-			"access token verified",
-			"request_id", requestID(c),
-			"duration_ms", time.Since(authStartedAt).Milliseconds(),
-			"user_id", ownerID,
-		)
 
-		imagePath, cleanup, err := receiveUploadedImage(c, maxUploadBytes)
+		uploads, batchResponse, err := receiveAuthenticatedUploads(
+			c,
+			maxUploadBytes,
+			maxBatchImages,
+		)
 		if err != nil {
-			return sendUploadError(c, err, maxUploadBytes, logger)
+			return sendBatchUploadError(
+				c,
+				err,
+				maxUploadBytes,
+				maxBatchImages,
+				logger,
+			)
 		}
-		defer cleanup()
-		logAcceptedUpload(c, imagePath, logger)
 
-		importStartedAt := time.Now()
-		logger.Infow(
-			"scoreboard import started",
-			"request_id", requestID(c),
-		)
-		result, err := importer.ImportScoreboard(
-			c.UserContext(),
-			ownerID,
-			imagePath,
-			filepath.Base(imagePath),
-		)
-		if err != nil {
-			return sendImportError(c, err, logger)
+		accepted := make([]acceptedImportJob, 0, len(uploads))
+		for _, upload := range uploads {
+			logAcceptedUpload(c, upload.imagePath, logger)
+			job := importJobs.Enqueue(
+				ownerID,
+				upload.imagePath,
+				filepath.Base(upload.imagePath),
+				requestID(c),
+				upload.cleanup,
+			)
+			accepted = append(accepted, newAcceptedImportJob(job))
 		}
-		logger.Infow(
-			"scoreboard import completed",
-			"request_id", requestID(c),
-			"duration_ms", time.Since(importStartedAt).Milliseconds(),
-			"node_war_id", result.ID,
-			"player_count", result.PlayerCount,
-			"needs_review", result.NeedsReview,
-		)
-		return c.Status(fiber.StatusCreated).JSON(result)
+		if !batchResponse {
+			return c.Status(fiber.StatusAccepted).JSON(accepted[0])
+		}
+		return c.Status(fiber.StatusAccepted).JSON(fiber.Map{
+			"jobs":  accepted,
+			"count": len(accepted),
+		})
 	}
 }
 
-var errImageRequired = errors.New("multipart image is required")
+type acceptedImportJob struct {
+	JobID       string                 `json:"job_id"`
+	Status      domain.ImportJobStatus `json:"status"`
+	StatusURL   string                 `json:"status_url"`
+	SubmittedAt time.Time              `json:"submitted_at"`
+}
+
+func newAcceptedImportJob(job domain.ImportJob) acceptedImportJob {
+	return acceptedImportJob{
+		JobID:       job.ID,
+		Status:      job.Status,
+		StatusURL:   "/v1/node-wars/jobs/" + job.ID,
+		SubmittedAt: job.SubmittedAt,
+	}
+}
+
+func importJobHandler(
+	importJobs ports.ScoreboardImportJobUseCase,
+	identityVerifier ports.IdentityVerifier,
+	logger ports.Logger,
+) fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		ownerID, err := authenticatedOwner(c, identityVerifier, logger)
+		if err != nil {
+			return err
+		}
+		job, ok := importJobs.Get(ownerID, c.Params("jobID"))
+		if !ok {
+			return fiber.NewError(fiber.StatusNotFound, "import job not found")
+		}
+		return c.JSON(job)
+	}
+}
+
+func nodeWarScoresHandler(
+	reader ports.NodeWarReadUseCase,
+	identityVerifier ports.IdentityVerifier,
+	logger ports.Logger,
+) fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		ownerID, err := authenticatedOwner(c, identityVerifier, logger)
+		if err != nil {
+			return err
+		}
+		scores, err := reader.GetNodeWarScores(
+			c.UserContext(),
+			ownerID,
+			c.Params("nodeWarID"),
+		)
+		if errors.Is(err, ports.ErrNodeWarNotFound) {
+			return fiber.NewError(fiber.StatusNotFound, "node war not found")
+		}
+		if err != nil {
+			logger.Errorw(
+				"node war scores read failed",
+				"request_id", requestID(c),
+				"error", err,
+			)
+			return fiber.NewError(
+				fiber.StatusInternalServerError,
+				"could not read node war scores",
+			)
+		}
+		return c.JSON(scores)
+	}
+}
+
+func authenticatedOwner(
+	c *fiber.Ctx,
+	identityVerifier ports.IdentityVerifier,
+	logger ports.Logger,
+) (string, error) {
+	accessToken, ok := bearerToken(c.Get(fiber.HeaderAuthorization))
+	if !ok {
+		logger.Warnw(
+			"malformed authorization header",
+			"request_id", requestID(c),
+		)
+		return "", fiber.NewError(
+			fiber.StatusUnauthorized,
+			"a valid bearer access token is required",
+		)
+	}
+	authStartedAt := time.Now()
+	logger.Infow(
+		"access token verification started",
+		"request_id", requestID(c),
+	)
+	ownerID, err := identityVerifier.VerifyAccessToken(c.UserContext(), accessToken)
+	if errors.Is(err, ports.ErrUnauthenticated) {
+		logger.Warnw(
+			"access token rejected",
+			"request_id", requestID(c),
+			"duration_ms", time.Since(authStartedAt).Milliseconds(),
+		)
+		return "", fiber.NewError(
+			fiber.StatusUnauthorized,
+			"the access token is invalid or expired",
+		)
+	}
+	if err != nil {
+		logger.Errorw(
+			"access token verification failed",
+			"request_id", requestID(c),
+			"duration_ms", time.Since(authStartedAt).Milliseconds(),
+			"error", err,
+		)
+		return "", fiber.NewError(
+			fiber.StatusServiceUnavailable,
+			"authentication service is unavailable",
+		)
+	}
+	logger.Infow(
+		"access token verified",
+		"request_id", requestID(c),
+		"duration_ms", time.Since(authStartedAt).Milliseconds(),
+		"user_id", ownerID,
+	)
+	return ownerID, nil
+}
+
+var (
+	errImageRequired  = errors.New("multipart image is required")
+	errImagesRequired = errors.New("multipart images are required")
+	errTooManyImages  = errors.New("too many uploaded images")
+)
+
+type stagedUpload struct {
+	imagePath string
+	cleanup   func()
+}
 
 func receiveUploadedImage(
 	c *fiber.Ctx,
@@ -248,7 +396,54 @@ func receiveUploadedImage(
 	if err != nil {
 		return "", func() {}, errImageRequired
 	}
+	return stageUploadedImage(upload, maxUploadBytes)
+}
 
+func receiveAuthenticatedUploads(
+	c *fiber.Ctx,
+	maxUploadBytes int64,
+	maxBatchImages int,
+) ([]stagedUpload, bool, error) {
+	form, err := c.MultipartForm()
+	if err != nil {
+		return nil, false, errImagesRequired
+	}
+	uploads := form.File["images"]
+	batchResponse := len(uploads) > 0
+	if !batchResponse {
+		uploads = form.File["image"]
+		if len(uploads) > 1 {
+			uploads = uploads[:1]
+		}
+	}
+	if len(uploads) == 0 {
+		return nil, batchResponse, errImagesRequired
+	}
+	if maxBatchImages < 1 || len(uploads) > maxBatchImages {
+		return nil, batchResponse, errTooManyImages
+	}
+
+	staged := make([]stagedUpload, 0, len(uploads))
+	for _, upload := range uploads {
+		imagePath, cleanup, err := stageUploadedImage(upload, maxUploadBytes)
+		if err != nil {
+			for _, existing := range staged {
+				existing.cleanup()
+			}
+			return nil, batchResponse, err
+		}
+		staged = append(staged, stagedUpload{
+			imagePath: imagePath,
+			cleanup:   cleanup,
+		})
+	}
+	return staged, batchResponse, nil
+}
+
+func stageUploadedImage(
+	upload *multipart.FileHeader,
+	maxUploadBytes int64,
+) (string, func(), error) {
 	temporaryDirectory, err := os.MkdirTemp("", "bdo-node-war-ocr-*")
 	if err != nil {
 		return "", func() {}, fmt.Errorf("create request temp directory: %w", err)
@@ -300,40 +495,33 @@ func sendUploadError(
 	}
 }
 
-func sendImportError(c *fiber.Ctx, err error, logger ports.Logger) error {
+func sendBatchUploadError(
+	c *fiber.Ctx,
+	err error,
+	maxUploadBytes int64,
+	maxBatchImages int,
+	logger ports.Logger,
+) error {
 	switch {
-	case errors.Is(err, context.DeadlineExceeded):
-		logger.Warnw("scoreboard import timed out", "request_id", requestID(c))
-		return c.Status(fiber.StatusGatewayTimeout).JSON(fiber.Map{
-			"error": "scoreboard OCR timed out",
+	case errors.Is(err, errImagesRequired):
+		logger.Warnw("image batch upload missing", "request_id", requestID(c))
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": "multipart form field \"images\" is required",
 		})
-	case errors.Is(err, ports.ErrUnprocessableScoreboard):
+	case errors.Is(err, errTooManyImages):
 		logger.Warnw(
-			"uploaded image was not a parseable scoreboard",
+			"image batch upload contains too many files",
 			"request_id", requestID(c),
-			"error", err,
+			"max_batch_images", maxBatchImages,
 		)
-		return c.Status(fiber.StatusUnprocessableEntity).JSON(fiber.Map{
-			"error": "the uploaded image could not be parsed as a Node War scoreboard",
-		})
-	case errors.Is(err, domain.ErrInvalidOCRResult):
-		logger.Warnw(
-			"parsed scoreboard contained invalid values",
-			"request_id", requestID(c),
-			"error", err,
-		)
-		return c.Status(fiber.StatusUnprocessableEntity).JSON(fiber.Map{
-			"error": "the parsed scoreboard contains invalid values",
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": fmt.Sprintf(
+				"no more than %d images may be uploaded at once",
+				maxBatchImages,
+			),
 		})
 	default:
-		logger.Errorw(
-			"scoreboard import failed",
-			"request_id", requestID(c),
-			"error", err,
-		)
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-			"error": "could not save the parsed scoreboard",
-		})
+		return sendUploadError(c, err, maxUploadBytes, logger)
 	}
 }
 
