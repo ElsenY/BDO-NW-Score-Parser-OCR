@@ -16,6 +16,7 @@ type Config struct {
 	DatabaseURL               string
 	SupabaseURL               string
 	SupabaseAPIKey            string
+	SupabaseSecretKey         string
 	PythonBin                 string
 	ScriptPath                string
 	ClassIconsPath            string
@@ -60,6 +61,10 @@ func Load() (Config, error) {
 		return Config{}, errors.New(
 			"SUPABASE_PUBLISHABLE_KEY or SUPABASE_ANON_KEY must be set",
 		)
+	}
+	supabaseSecretKey, err := requiredEnv("SUPABASE_SECRET_KEY")
+	if err != nil {
+		return Config{}, err
 	}
 
 	scriptPath, err := absolutePath(
@@ -140,6 +145,7 @@ func Load() (Config, error) {
 		DatabaseURL:               databaseURL,
 		SupabaseURL:               supabaseURL,
 		SupabaseAPIKey:            supabaseAPIKey,
+		SupabaseSecretKey:         supabaseSecretKey,
 		PythonBin:                 pythonBin,
 		ScriptPath:                scriptPath,
 		ClassIconsPath:            classIconsPath,

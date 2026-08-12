@@ -22,7 +22,7 @@ func New(
 	maxUploadBytes int64,
 	logger ports.Logger,
 ) *fiber.App {
-	return newApp(parser, nil, nil, nil, maxUploadBytes, 1, logger)
+	return newApp(parser, nil, nil, nil, nil, nil, maxUploadBytes, 1, logger)
 }
 
 func NewWithPersistence(
@@ -39,6 +39,32 @@ func NewWithPersistence(
 		importJobs,
 		nodeWarReader,
 		identityVerifier,
+		nil,
+		nil,
+		maxUploadBytes,
+		maxBatchImages,
+		logger,
+	)
+}
+
+func NewWithAuthentication(
+	parser ports.ScoreboardUseCase,
+	importJobs ports.ScoreboardImportJobUseCase,
+	nodeWarReader ports.NodeWarReadUseCase,
+	identityVerifier ports.IdentityVerifier,
+	auth ports.AuthUseCase,
+	authLimiter *AuthRateLimiter,
+	maxUploadBytes int64,
+	maxBatchImages int,
+	logger ports.Logger,
+) *fiber.App {
+	return newApp(
+		parser,
+		importJobs,
+		nodeWarReader,
+		identityVerifier,
+		auth,
+		authLimiter,
 		maxUploadBytes,
 		maxBatchImages,
 		logger,
@@ -50,6 +76,8 @@ func newApp(
 	importJobs ports.ScoreboardImportJobUseCase,
 	nodeWarReader ports.NodeWarReadUseCase,
 	identityVerifier ports.IdentityVerifier,
+	auth ports.AuthUseCase,
+	authLimiter *AuthRateLimiter,
 	maxUploadBytes int64,
 	maxBatchImages int,
 	logger ports.Logger,
@@ -84,6 +112,10 @@ func newApp(
 		return c.JSON(fiber.Map{"status": "ok"})
 	})
 	app.Post("/v1/parse", parseScoreboardHandler(parser, maxUploadBytes, logger))
+	if auth != nil {
+		app.Post("/v1/auth/register", registerHandler(auth, authLimiter))
+		app.Post("/v1/auth/login", loginHandler(auth, authLimiter))
+	}
 	if importJobs != nil && nodeWarReader != nil && identityVerifier != nil {
 		app.Post(
 			"/v1/node-wars",

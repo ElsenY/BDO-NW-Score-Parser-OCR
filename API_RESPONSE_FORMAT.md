@@ -12,6 +12,8 @@ the server logs.
 | Method | Route | Authentication | Success response |
 | --- | --- | --- | --- |
 | `GET` | `/healthz` | None | `200` health status |
+| `POST` | `/v1/auth/register` | None | `201` session or `202` email confirmation required |
+| `POST` | `/v1/auth/login` | None | `200` Supabase session |
 | `POST` | `/v1/parse` | None | `200` complete OCR result; never saved |
 | `POST` | `/v1/node-wars` | Optional | Without a token: `200` complete OCR result; not saved |
 | `POST` | `/v1/node-wars` | Bearer token | `202` background import job |
@@ -33,6 +35,67 @@ Supported formats are PNG, JPEG, WebP, BMP, and TIFF.
   "status": "ok"
 }
 ```
+
+## Username registration
+
+`POST /v1/auth/register` requires `application/json`:
+
+```json
+{
+  "email": "player@example.com",
+  "username": "PlayerOne",
+  "password": "password123"
+}
+```
+
+Usernames contain 3-30 ASCII letters, numbers, or underscores and are unique
+case-insensitively. With email confirmation enabled, success returns
+`202 Accepted`:
+
+```json
+{
+  "status": "email_confirmation_required"
+}
+```
+
+If Supabase immediately confirms the account, success returns `201 Created`
+with the session format shown below. An unavailable username returns
+`409 Conflict`.
+
+## Username login
+
+`POST /v1/auth/login` requires `application/json`:
+
+```json
+{
+  "username": "PlayerOne",
+  "password": "password123"
+}
+```
+
+Success returns `200 OK` with `Cache-Control: no-store`:
+
+```json
+{
+  "access_token": "SUPABASE_ACCESS_TOKEN",
+  "refresh_token": "SUPABASE_REFRESH_TOKEN",
+  "token_type": "bearer",
+  "expires_in": 3600
+}
+```
+
+Both an unknown username and an incorrect password return `401 Unauthorized`
+with the same response:
+
+```json
+{
+  "error": "invalid username or password"
+}
+```
+
+Repeated login or registration attempts can return `429 Too Many Requests`.
+Send the returned access token to protected Node War endpoints as a bearer
+token.
 
 ## Parse-only response
 
@@ -384,13 +447,19 @@ Every handled HTTP error uses the same shape:
 
 | Status | Situation | Error message |
 | --- | --- | --- |
+| `400 Bad Request` | Registration fields are invalid | `invalid registration request` |
+| `400 Bad Request` | Supabase rejects registration | `registration could not be completed` |
 | `400 Bad Request` | Missing multipart `image` field | `multipart form field \"image\" is required` |
 | `400 Bad Request` | Missing authenticated upload fields | `multipart form field \"images\" is required` |
 | `400 Bad Request` | Batch contains too many images | `no more than <N> images may be uploaded at once` |
+| `401 Unauthorized` | Username is unknown or password is incorrect | `invalid username or password` |
 | `401 Unauthorized` | Malformed bearer header | `a valid bearer access token is required` |
 | `401 Unauthorized` | Invalid or expired token | `the access token is invalid or expired` |
+| `409 Conflict` | Username is already used | `username is unavailable` |
 | `413 Content Too Large` | Image exceeds configured limit | `image exceeds the <N> MB upload limit` |
+| `415 Unsupported Media Type` | Auth request is not JSON | `content type must be application/json` |
 | `415 Unsupported Media Type` | Unsupported or empty image | `image must be PNG, JPEG, WebP, BMP, or TIFF` |
+| `429 Too Many Requests` | Login or registration rate limit reached | `too many login attempts` or `too many registration attempts` |
 | `404 Not Found` | Job is missing, expired, or owned by another user | `import job not found` |
 | `404 Not Found` | Node War is missing or owned by another user | `node war not found` |
 | `422 Unprocessable Entity` | Synchronous parse-only OCR cannot parse the image | `the uploaded image could not be parsed as a Node War scoreboard` |

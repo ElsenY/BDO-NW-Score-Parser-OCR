@@ -1,20 +1,35 @@
 # BDO Node War Score Parser API
 
 This GoFiber API accepts one scoreboard screenshot and runs
-`node_war_scoreboard_ocr.py`. It supports a parse-only endpoint and an
-authenticated endpoint that normalizes and atomically saves the Node War to
-PostgreSQL.
+`node_war_scoreboard_ocr.py`. It supports username registration and login, a
+parse-only endpoint, and authenticated endpoints that normalize and atomically
+save Node Wars to PostgreSQL.
 
 ## Setup
 
 Go 1.24 or newer is recommended for this project. Create a Python virtual
-environment and install the OCR dependencies:
+environment, install the PaddlePaddle inference engine, and then install the
+project's Python dependencies. The application defaults to CPU inference:
 
 ```sh
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
+.venv/bin/python -m pip install paddlepaddle==3.2.0 \
+  -i https://www.paddlepaddle.org.cn/packages/stable/cpu/
+.venv/bin/python -m pip install -r requirements.txt
 go mod download
 ```
+
+For GPU inference, install the `paddlepaddle-gpu` wheel appropriate for the
+machine's operating system and GPU driver instead of the CPU wheel above, then
+pass a device such as `--device gpu:0` when invoking the Python parser directly.
+Follow PaddleOCR's
+[PaddlePaddle installation guide](https://www.paddleocr.ai/main/en/version3.x/paddlepaddle_installation.html)
+for the current platform-specific command.
+
+`requirements.txt` pins PaddleOCR 3.7.0 because the parser's default
+`PP-OCRv6_medium_rec` model was introduced in that release. PaddlePaddle is
+installed separately because its CPU and GPU distributions are mutually
+exclusive and platform-specific.
 
 The Python dependencies may download PaddleOCR models the first time the
 endpoint runs. By default, English OCR handles the scoreboard structure and
@@ -35,7 +50,9 @@ the shell or deployment platform take precedence, and production deployments do
 not need an `.env` file.
 
 `DATABASE_URL` is a backend secret and must never be sent to the frontend. Apply
-the Supabase migrations before starting the API.
+the Supabase migrations before starting the API. `SUPABASE_SECRET_KEY` is used
+only by the backend to remove an incomplete Auth registration when its username
+mapping cannot be saved. Never expose it to browser or mobile clients.
 
 ```sh
 go run ./cmd
@@ -125,6 +142,39 @@ Health check:
 curl http://localhost:3000/healthz
 ```
 
+## Username registration and login
+
+Registration still uses a real email so Supabase can perform email confirmation
+and account recovery. The username is a private login alias; the backend stores
+its email mapping in the unexposed `private` database schema.
+
+Register:
+
+```sh
+curl -X POST \
+  -H "Content-Type: application/json" \
+  -d '{"email":"player@example.com","username":"PlayerOne","password":"password123"}' \
+  http://localhost:3000/v1/auth/register
+```
+
+When email confirmation is enabled, registration returns `202 Accepted` with
+`{"status":"email_confirmation_required"}`. Otherwise it returns a Supabase
+session immediately.
+
+Log in:
+
+```sh
+curl -X POST \
+  -H "Content-Type: application/json" \
+  -d '{"username":"PlayerOne","password":"password123"}' \
+  http://localhost:3000/v1/auth/login
+```
+
+Use the returned `access_token` with existing protected endpoints. Usernames
+are 3-30 ASCII letters, numbers, or underscores and are unique regardless of
+case. Passwords must contain 8-128 bytes. The current version does not support
+changing usernames or account email addresses through this API.
+
 ## Logging
 
 The API writes structured JSON logs with Zap's sugared logger. Each HTTP request
@@ -176,6 +226,7 @@ cleaned according to the deployment's retention policy.
 | `SUPABASE_URL` | required | Supabase project URL used to verify access tokens |
 | `SUPABASE_PUBLISHABLE_KEY` | required | Publishable key sent to Supabase Auth |
 | `SUPABASE_ANON_KEY` | unset | Legacy fallback when no publishable key is set |
+| `SUPABASE_SECRET_KEY` | required | Server-only key used for compensating deletion of incomplete registrations |
 | `PYTHON_BIN` | `.venv/bin/python`, parent `.venv`, or `python3` | Python executable |
 | `OCR_SCRIPT` | `node_war_scoreboard_ocr.py` | OCR script path |
 | `OCR_LANG` | `en` | PaddleOCR language for scoreboard structure and initial statistics |

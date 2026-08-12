@@ -1009,13 +1009,15 @@ def main() -> int:
         raise SystemExit(f"No supported images found in: {input_path}")
 
     try:
+        import paddle  # noqa: F401 - verifies the selected inference engine
         from PIL import Image
         from paddleocr import PaddleOCR, TextRecognition
         if not args.no_class_recognition:
             import cv2  # noqa: F401 - verifies the image-matching dependency
     except ModuleNotFoundError as error:
         raise SystemExit(
-            "Missing OCR dependencies. Install them with: pip install -r requirements.txt"
+            "Missing OCR dependencies. Install PaddlePaddle and the project "
+            "packages as described in the README Setup section."
         ) from error
 
     args.output.mkdir(parents=True, exist_ok=True)

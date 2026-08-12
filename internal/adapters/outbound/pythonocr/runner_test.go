@@ -13,9 +13,16 @@ import (
 )
 
 func TestRunnerReturnsGeneratedJSON(t *testing.T) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 is not installed")
+	python := ""
+	for _, candidate := range []string{"python3", "python"} {
+		path, err := exec.LookPath(candidate)
+		if err == nil && exec.Command(path, "-c", "import sys").Run() == nil {
+			python = path
+			break
+		}
+	}
+	if python == "" {
+		t.Skip("a working Python interpreter is not installed")
 	}
 
 	directory := t.TempDir()

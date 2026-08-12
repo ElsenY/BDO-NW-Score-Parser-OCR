@@ -57,6 +57,15 @@ func run(logger ports.Logger) error {
 	if err != nil {
 		return err
 	}
+	authProvider, err := supabaseauth.NewClient(
+		cfg.SupabaseURL,
+		cfg.SupabaseAPIKey,
+		cfg.SupabaseSecretKey,
+		nil,
+	)
+	if err != nil {
+		return err
+	}
 	failedArchive, err := failurearchive.New(cfg.FailedOutputPath)
 	if err != nil {
 		return err
@@ -91,11 +100,15 @@ func run(logger ports.Logger) error {
 		logger,
 	)
 	nodeWarReader := services.NewNodeWarReader(repository)
-	app := httpapi.NewWithPersistence(
+	authService := services.NewAuth(repository, authProvider, 10*time.Second, logger)
+	authLimiter := httpapi.NewAuthRateLimiter(10*time.Minute, 10, 5, 5)
+	app := httpapi.NewWithAuthentication(
 		parseScoreboard,
 		importJobs,
 		nodeWarReader,
 		identityVerifier,
+		authService,
+		authLimiter,
 		cfg.MaxUploadBytes,
 		cfg.MaxBatchImages,
 		logger,

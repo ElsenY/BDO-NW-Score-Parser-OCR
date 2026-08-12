@@ -11,13 +11,12 @@ func TestLoadEnvironmentLoadsDotEnvWithoutOverwritingProcessEnvironment(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
+	temporaryDirectory := t.TempDir()
 	t.Cleanup(func() {
 		if err := os.Chdir(workingDirectory); err != nil {
 			t.Errorf("restore working directory: %v", err)
 		}
 	})
-
-	temporaryDirectory := t.TempDir()
 	if err := os.WriteFile(
 		filepath.Join(temporaryDirectory, ".env"),
 		[]byte("DOTENV_ONLY=from-file\nEXISTING_VALUE=from-file\n"),
@@ -48,12 +47,13 @@ func TestLoadEnvironmentAllowsMissingDotEnv(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	temporaryDirectory := t.TempDir()
 	t.Cleanup(func() {
 		if err := os.Chdir(workingDirectory); err != nil {
 			t.Errorf("restore working directory: %v", err)
 		}
 	})
-	if err := os.Chdir(t.TempDir()); err != nil {
+	if err := os.Chdir(temporaryDirectory); err != nil {
 		t.Fatal(err)
 	}
 

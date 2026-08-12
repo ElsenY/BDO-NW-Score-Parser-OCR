@@ -22,6 +22,7 @@ type Repository struct {
 
 var _ ports.NodeWarRepository = (*Repository)(nil)
 var _ ports.NodeWarReadRepository = (*Repository)(nil)
+var _ ports.UsernameRepository = (*Repository)(nil)
 
 func New(ctx context.Context, databaseURL string) (*Repository, error) {
 	config, err := pgxpool.ParseConfig(databaseURL)
@@ -64,6 +65,22 @@ func (r *Repository) ListByOwner(
 	ownerID string,
 ) (domain.NodeWarList, error) {
 	return listByOwner(ctx, r.pool, ownerID)
+}
+
+func (r *Repository) CreateUsername(
+	ctx context.Context,
+	userID string,
+	username string,
+	email string,
+) error {
+	return createUsername(ctx, r.pool, userID, username, email)
+}
+
+func (r *Repository) EmailByUsername(
+	ctx context.Context,
+	username string,
+) (string, error) {
+	return emailByUsername(ctx, r.pool, username)
 }
 
 type transactionBeginner interface {
