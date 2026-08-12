@@ -15,6 +15,7 @@ import (
 	"bdo-node-war-score-parser/internal/config"
 	"bdo-node-war-score-parser/internal/core/ports"
 	"bdo-node-war-score-parser/internal/core/services"
+
 	"github.com/joho/godotenv"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"

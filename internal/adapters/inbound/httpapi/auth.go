@@ -6,8 +6,9 @@ import (
 	"sync"
 	"time"
 
-	httphelper "bdo-node-war-score-parser/internal/adapters/inbound/httpapi/helper"
 	"bdo-node-war-score-parser/internal/core/ports"
+	"bdo-node-war-score-parser/internal/helper"
+
 	"github.com/gofiber/fiber/v2"
 )
 
@@ -106,7 +107,7 @@ func registerHandler(
 			return fiber.NewError(fiber.StatusTooManyRequests, "too many registration attempts")
 		}
 		var request registerRequest
-		if err := httphelper.DecodeStrictJSON(c, &request, maxAuthRequestBytes); err != nil {
+		if err := helper.DecodeStrictJSON(c, &request, maxAuthRequestBytes); err != nil {
 			return err
 		}
 		result, err := auth.Register(
@@ -150,7 +151,7 @@ func loginHandler(
 ) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		var request loginRequest
-		if err := httphelper.DecodeStrictJSON(c, &request, maxAuthRequestBytes); err != nil {
+		if err := helper.DecodeStrictJSON(c, &request, maxAuthRequestBytes); err != nil {
 			return err
 		}
 		if !limiter.AllowLogin(c.IP(), request.Username) {

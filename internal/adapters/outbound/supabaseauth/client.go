@@ -43,11 +43,11 @@ func NewClient(
 	}
 	publishableKey = strings.TrimSpace(publishableKey)
 	if publishableKey == "" {
-		return nil, errors.New("Supabase publishable key must not be empty")
+		return nil, errors.New("supabase publishable key must not be empty")
 	}
 	secretKey = strings.TrimSpace(secretKey)
 	if secretKey == "" {
-		return nil, errors.New("Supabase secret key must not be empty")
+		return nil, errors.New("supabase secret key must not be empty")
 	}
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 10 * time.Second}
@@ -247,7 +247,7 @@ func decodeAuthResponse(reader io.Reader, destination any) error {
 		return errors.New("read Supabase Auth response")
 	}
 	if len(content) > maxAuthResponseBytes {
-		return errors.New("Supabase Auth response exceeds 1 MiB")
+		return errors.New("supabase auth response exceeds 1 MiB")
 	}
 	if err := json.Unmarshal(content, destination); err != nil {
 		return errors.New("decode Supabase Auth response")

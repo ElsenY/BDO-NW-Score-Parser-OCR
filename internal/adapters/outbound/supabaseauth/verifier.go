@@ -35,7 +35,7 @@ func New(baseURL string, apiKey string, client *http.Client) (*Verifier, error) 
 	}
 	apiKey = strings.TrimSpace(apiKey)
 	if apiKey == "" {
-		return nil, errors.New("Supabase publishable key must not be empty")
+		return nil, errors.New("supabase publishable key must not be empty")
 	}
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Second}
@@ -74,7 +74,7 @@ func (v *Verifier) VerifyAccessToken(
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxAuthResponseBytes))
-		return "", fmt.Errorf("Supabase Auth returned status %d", response.StatusCode)
+		return "", fmt.Errorf("supabase auth returned status %d", response.StatusCode)
 	}
 
 	var user struct {
@@ -86,7 +86,7 @@ func (v *Verifier) VerifyAccessToken(
 	}
 	userID, err := uuid.Parse(user.ID)
 	if err != nil {
-		return "", fmt.Errorf("Supabase Auth returned invalid user ID: %w", err)
+		return "", fmt.Errorf("supabase auth returned invalid user ID: %w", err)
 	}
 	return userID.String(), nil
 }
