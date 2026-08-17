@@ -159,7 +159,8 @@ func (c *Client) SignIn(
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusBadRequest ||
 		response.StatusCode == http.StatusUnauthorized ||
-		response.StatusCode == http.StatusForbidden {
+		response.StatusCode == http.StatusForbidden ||
+		response.StatusCode == http.StatusUnprocessableEntity {
 		discardAuthResponse(response.Body)
 		return domain.AuthSession{}, ports.ErrInvalidCredentials
 	}
@@ -167,6 +168,44 @@ func (c *Client) SignIn(
 		discardAuthResponse(response.Body)
 		return domain.AuthSession{}, fmt.Errorf(
 			"%w: Supabase login returned status %d",
+			ports.ErrAuthUnavailable,
+			response.StatusCode,
+		)
+	}
+	var payload authResponse
+	if err := decodeAuthResponse(response.Body, &payload); err != nil {
+		return domain.AuthSession{}, fmt.Errorf("%w: %v", ports.ErrAuthUnavailable, err)
+	}
+	return sessionFromResponse(payload)
+}
+
+func (c *Client) RefreshSession(
+	ctx context.Context,
+	refreshToken string,
+) (domain.AuthSession, error) {
+	response, err := c.doJSON(
+		ctx,
+		http.MethodPost,
+		c.baseURL+"/token?grant_type=refresh_token",
+		c.publishableKey,
+		false,
+		map[string]string{"refresh_token": refreshToken},
+	)
+	if err != nil {
+		return domain.AuthSession{}, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode == http.StatusBadRequest ||
+		response.StatusCode == http.StatusUnauthorized ||
+		response.StatusCode == http.StatusForbidden ||
+		response.StatusCode == http.StatusUnprocessableEntity {
+		discardAuthResponse(response.Body)
+		return domain.AuthSession{}, ports.ErrInvalidRefreshToken
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		discardAuthResponse(response.Body)
+		return domain.AuthSession{}, fmt.Errorf(
+			"%w: Supabase token refresh returned status %d",
 			ports.ErrAuthUnavailable,
 			response.StatusCode,
 		)

@@ -49,10 +49,13 @@ type fakeAuthProvider struct {
 	signupErr      error
 	signinSession  domain.AuthSession
 	signinErr      error
+	refreshSession domain.AuthSession
+	refreshErr     error
 	deleteErr      error
 	signinEmail    string
 	signinPassword string
 	deletedUserID  string
+	refreshToken   string
 }
 
 func (p *fakeAuthProvider) SignUp(
@@ -71,6 +74,14 @@ func (p *fakeAuthProvider) SignIn(
 	p.signinEmail = email
 	p.signinPassword = password
 	return p.signinSession, p.signinErr
+}
+
+func (p *fakeAuthProvider) RefreshSession(
+	_ context.Context,
+	refreshToken string,
+) (domain.AuthSession, error) {
+	p.refreshToken = refreshToken
+	return p.refreshSession, p.refreshErr
 }
 
 func (p *fakeAuthProvider) DeleteUser(_ context.Context, userID string) error {
@@ -147,5 +158,33 @@ func TestAuthLoginHidesMissingUsername(t *testing.T) {
 	_, err := service.Login(context.Background(), "MissingUser", "password123")
 	if !errors.Is(err, ports.ErrInvalidCredentials) {
 		t.Fatalf("error = %v, want invalid credentials", err)
+	}
+}
+
+func TestAuthRefreshPassesOpaqueTokenToProvider(t *testing.T) {
+	provider := &fakeAuthProvider{refreshSession: domain.AuthSession{
+		AccessToken:  "new-access-token",
+		RefreshToken: "new-refresh-token",
+	}}
+	service := NewAuth(&fakeUsernameRepository{}, provider, time.Second, ports.NopLogger{})
+	session, err := service.Refresh(context.Background(), "current-refresh-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if session.AccessToken != "new-access-token" ||
+		provider.refreshToken != "current-refresh-token" {
+		t.Fatalf("session = %#v, refresh token = %q", session, provider.refreshToken)
+	}
+}
+
+func TestAuthRefreshRejectsMalformedTokenBeforeProviderCall(t *testing.T) {
+	provider := &fakeAuthProvider{}
+	service := NewAuth(&fakeUsernameRepository{}, provider, time.Second, ports.NopLogger{})
+	_, err := service.Refresh(context.Background(), " invalid token ")
+	if !errors.Is(err, ports.ErrInvalidAuthInput) {
+		t.Fatalf("error = %v, want invalid input", err)
+	}
+	if provider.refreshToken != "" {
+		t.Fatalf("provider received refresh token %q", provider.refreshToken)
 	}
 }

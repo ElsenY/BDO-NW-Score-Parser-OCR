@@ -115,6 +115,7 @@ func newApp(
 	if auth != nil {
 		app.Post("/v1/auth/register", registerHandler(auth, authLimiter))
 		app.Post("/v1/auth/login", loginHandler(auth, authLimiter))
+		app.Post("/v1/auth/refresh", refreshHandler(auth, authLimiter))
 	}
 	if importJobs != nil && nodeWarReader != nil && identityVerifier != nil {
 		app.Post(

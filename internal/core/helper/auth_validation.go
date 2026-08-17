@@ -4,13 +4,15 @@ import (
 	"net/mail"
 	"regexp"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
 const (
-	minimumPasswordBytes = 8
-	maximumPasswordBytes = 128
-	maximumEmailBytes    = 254
+	minimumPasswordBytes     = 8
+	maximumPasswordBytes     = 128
+	maximumEmailBytes        = 254
+	maximumRefreshTokenBytes = 4096
 )
 
 var usernamePattern = regexp.MustCompile(`^[A-Za-z0-9_]{3,30}$`)
@@ -39,4 +41,17 @@ func ValidatePassword(value string) bool {
 	return len(value) >= minimumPasswordBytes &&
 		len(value) <= maximumPasswordBytes &&
 		utf8.ValidString(value)
+}
+
+// ValidateRefreshToken checks an opaque refresh token without modifying it.
+func ValidateRefreshToken(value string) bool {
+	if value == "" || len(value) > maximumRefreshTokenBytes || !utf8.ValidString(value) {
+		return false
+	}
+	for _, character := range value {
+		if unicode.IsSpace(character) || unicode.IsControl(character) {
+			return false
+		}
+	}
+	return true
 }

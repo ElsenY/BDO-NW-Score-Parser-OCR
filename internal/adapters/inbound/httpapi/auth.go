@@ -19,9 +19,9 @@ type authRateEntry struct {
 	resetTime time.Time
 }
 
-// AuthRateLimiter provides basic single-process protection for registration
-// and password login endpoints. A shared limiter is needed for multiple API
-// replicas.
+// AuthRateLimiter provides basic single-process protection for registration,
+// password login, and token refresh endpoints. A shared limiter is needed for
+// multiple API replicas.
 type AuthRateLimiter struct {
 	mutex              sync.Mutex
 	entries            map[string]authRateEntry
@@ -65,6 +65,13 @@ func (l *AuthRateLimiter) AllowRegistration(ip string) bool {
 	return l.allow([]string{"register-ip:" + ip}, []int{l.registerIPLimit})
 }
 
+func (l *AuthRateLimiter) AllowRefresh(ip string) bool {
+	if l == nil {
+		return true
+	}
+	return l.allow([]string{"refresh-ip:" + ip}, []int{l.loginIPLimit})
+}
+
 func (l *AuthRateLimiter) allow(keys []string, limits []int) bool {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
@@ -96,6 +103,10 @@ type registerRequest struct {
 type loginRequest struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
+}
+
+type refreshRequest struct {
+	RefreshToken string `json:"refresh_token"`
 }
 
 func registerHandler(
@@ -163,6 +174,35 @@ func loginHandler(
 			return fiber.NewError(fiber.StatusBadRequest, "invalid login request")
 		case errors.Is(err, ports.ErrInvalidCredentials):
 			return fiber.NewError(fiber.StatusUnauthorized, "invalid username or password")
+		case err != nil:
+			return fiber.NewError(
+				fiber.StatusServiceUnavailable,
+				"authentication service is unavailable",
+			)
+		}
+		c.Set(fiber.HeaderCacheControl, "no-store")
+		return c.JSON(session)
+	}
+}
+
+func refreshHandler(
+	auth ports.AuthUseCase,
+	limiter *AuthRateLimiter,
+) fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		if !limiter.AllowRefresh(c.IP()) {
+			return fiber.NewError(fiber.StatusTooManyRequests, "too many refresh attempts")
+		}
+		var request refreshRequest
+		if err := helper.DecodeStrictJSON(c, &request, maxAuthRequestBytes); err != nil {
+			return err
+		}
+		session, err := auth.Refresh(c.UserContext(), request.RefreshToken)
+		switch {
+		case errors.Is(err, ports.ErrInvalidAuthInput):
+			return fiber.NewError(fiber.StatusBadRequest, "invalid refresh request")
+		case errors.Is(err, ports.ErrInvalidRefreshToken):
+			return fiber.NewError(fiber.StatusUnauthorized, "invalid refresh token")
 		case err != nil:
 			return fiber.NewError(
 				fiber.StatusServiceUnavailable,

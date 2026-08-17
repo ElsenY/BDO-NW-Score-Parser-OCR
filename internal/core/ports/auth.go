@@ -9,6 +9,7 @@ import (
 
 var ErrInvalidAuthInput = errors.New("invalid authentication input")
 var ErrInvalidCredentials = errors.New("invalid credentials")
+var ErrInvalidRefreshToken = errors.New("invalid refresh token")
 var ErrUsernameUnavailable = errors.New("username unavailable")
 var ErrRegistrationRejected = errors.New("registration rejected")
 var ErrAuthUnavailable = errors.New("authentication service unavailable")
@@ -35,6 +36,10 @@ type AuthProvider interface {
 		email string,
 		password string,
 	) (domain.AuthSession, error)
+	RefreshSession(
+		ctx context.Context,
+		refreshToken string,
+	) (domain.AuthSession, error)
 	DeleteUser(ctx context.Context, userID string) error
 }
 
@@ -49,5 +54,9 @@ type AuthUseCase interface {
 		ctx context.Context,
 		username string,
 		password string,
+	) (domain.AuthSession, error)
+	Refresh(
+		ctx context.Context,
+		refreshToken string,
 	) (domain.AuthSession, error)
 }

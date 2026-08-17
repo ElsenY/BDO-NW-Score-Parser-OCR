@@ -80,6 +80,59 @@ func TestClientSignsInAndReturnsSession(t *testing.T) {
 	}
 }
 
+func TestClientRefreshesAndReturnsRotatedSession(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/auth/v1/token" ||
+			r.URL.Query().Get("grant_type") != "refresh_token" {
+			t.Fatalf("method = %q, URL = %s", r.Method, r.URL.String())
+		}
+		if r.Header.Get("apikey") != "publishable-key" ||
+			r.Header.Get("Authorization") != "" {
+			t.Fatalf(
+				"apikey = %q, authorization = %q",
+				r.Header.Get("apikey"),
+				r.Header.Get("Authorization"),
+			)
+		}
+		var request map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Fatal(err)
+		}
+		if request["refresh_token"] != "current-refresh-token" {
+			t.Fatalf("request = %#v", request)
+		}
+		_, _ = w.Write([]byte(`{
+			"access_token":"new-access-token",
+			"refresh_token":"new-refresh-token",
+			"token_type":"bearer",
+			"expires_in":3600
+		}`))
+	}))
+	defer server.Close()
+	client, _ := NewClient(server.URL, "publishable-key", "sb_secret_test", server.Client())
+	session, err := client.RefreshSession(context.Background(), "current-refresh-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if session.AccessToken != "new-access-token" ||
+		session.RefreshToken != "new-refresh-token" {
+		t.Fatalf("session = %#v", session)
+	}
+}
+
+func TestClientMapsRejectedRefreshToken(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid refresh token"}`))
+	}))
+	defer server.Close()
+	client, _ := NewClient(server.URL, "publishable-key", "sb_secret_test", server.Client())
+	_, err := client.RefreshSession(context.Background(), "expired-refresh-token")
+	if !errors.Is(err, ports.ErrInvalidRefreshToken) {
+		t.Fatalf("error = %v, want invalid refresh token", err)
+	}
+}
+
 func TestClientDeletesUserWithOpaqueSecretKey(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodDelete || r.URL.Path != "/auth/v1/admin/users/"+testAuthUserID {

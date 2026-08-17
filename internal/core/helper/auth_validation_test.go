@@ -57,3 +57,22 @@ func TestValidatePassword(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateRefreshToken(t *testing.T) {
+	t.Parallel()
+
+	if !ValidateRefreshToken("v1.valid-refresh-token") {
+		t.Fatal("opaque refresh token should be valid")
+	}
+	for _, value := range []string{
+		"",
+		" token-with-spaces ",
+		"token\nwith-control",
+		strings.Repeat("a", maximumRefreshTokenBytes+1),
+		string([]byte{0xff}),
+	} {
+		if ValidateRefreshToken(value) {
+			t.Fatalf("ValidateRefreshToken(%q) unexpectedly succeeded", value)
+		}
+	}
+}

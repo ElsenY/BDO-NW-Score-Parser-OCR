@@ -127,3 +127,13 @@ func (a *Auth) Login(
 	}
 	return session, nil
 }
+
+func (a *Auth) Refresh(
+	ctx context.Context,
+	refreshToken string,
+) (domain.AuthSession, error) {
+	if !corehelper.ValidateRefreshToken(refreshToken) {
+		return domain.AuthSession{}, ports.ErrInvalidAuthInput
+	}
+	return a.provider.RefreshSession(ctx, refreshToken)
+}
