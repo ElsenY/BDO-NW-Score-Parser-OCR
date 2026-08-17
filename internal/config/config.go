@@ -28,7 +28,6 @@ type Config struct {
 	MaxBatchImages            int
 	OCRTimeout                time.Duration
 	OCRConcurrency            int
-	ImportJobRetention        time.Duration
 }
 
 func Load() (Config, error) {
@@ -130,16 +129,6 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("OCR_TIMEOUT must be a positive Go duration such as 10m")
 		}
 	}
-	importJobRetention := 24 * time.Hour
-	if value := strings.TrimSpace(os.Getenv("IMPORT_JOB_RETENTION")); value != "" {
-		importJobRetention, err = time.ParseDuration(value)
-		if err != nil || importJobRetention <= 0 {
-			return Config{}, fmt.Errorf(
-				"IMPORT_JOB_RETENTION must be a positive Go duration such as 24h",
-			)
-		}
-	}
-
 	return Config{
 		Address:                   address,
 		DatabaseURL:               databaseURL,
@@ -157,7 +146,6 @@ func Load() (Config, error) {
 		MaxBatchImages:            maxBatchImages,
 		OCRTimeout:                ocrTimeout,
 		OCRConcurrency:            ocrConcurrency,
-		ImportJobRetention:        importJobRetention,
 	}, nil
 }
 

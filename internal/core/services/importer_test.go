@@ -48,14 +48,17 @@ func (a *recordingFailureArchiver) ArchiveParseFailure(
 type recordingRepository struct {
 	created *domain.NodeWar
 	ownerID string
+	jobID   string
 }
 
-func (r *recordingRepository) Create(
+func (r *recordingRepository) CompleteImport(
 	_ context.Context,
 	ownerID string,
+	jobID string,
 	war domain.NodeWar,
 ) (string, error) {
 	r.ownerID = ownerID
+	r.jobID = jobID
 	r.created = &war
 	return "war-id", nil
 }
@@ -77,6 +80,7 @@ func TestImporterNormalizesAndPersistsScoreboard(t *testing.T) {
 	result, err := service.ImportScoreboard(
 		context.Background(),
 		"user-id",
+		"job-id",
 		"/tmp/score.png",
 		"score.png",
 	)
@@ -86,8 +90,14 @@ func TestImporterNormalizesAndPersistsScoreboard(t *testing.T) {
 	if result.ID != "war-id" || result.PlayerCount != 1 {
 		t.Fatalf("result = %+v", result)
 	}
-	if repository.created == nil || repository.ownerID != "user-id" {
-		t.Fatalf("repository owner = %q, war = %+v", repository.ownerID, repository.created)
+	if repository.created == nil || repository.ownerID != "user-id" ||
+		repository.jobID != "job-id" {
+		t.Fatalf(
+			"repository owner = %q, job = %q, war = %+v",
+			repository.ownerID,
+			repository.jobID,
+			repository.created,
+		)
 	}
 }
 
@@ -107,6 +117,7 @@ func TestImporterArchivesRawOCRDataWhenNormalizationFails(t *testing.T) {
 	_, err := service.ImportScoreboard(
 		context.Background(),
 		"user-id",
+		"job-id",
 		"/tmp/score.png",
 		"score.png",
 	)

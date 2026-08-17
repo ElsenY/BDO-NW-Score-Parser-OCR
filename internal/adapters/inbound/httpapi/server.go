@@ -7,6 +7,7 @@ import (
 	"mime/multipart"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -132,6 +133,10 @@ func newApp(
 		app.Get(
 			"/v1/node-wars",
 			listNodeWarsHandler(nodeWarReader, identityVerifier, logger),
+		)
+		app.Get(
+			"/v1/node-wars/jobs",
+			importJobListHandler(importJobs, identityVerifier, logger),
 		)
 		app.Get(
 			"/v1/node-wars/jobs/:jobID",
@@ -267,17 +272,32 @@ func importScoreboardHandler(
 			)
 		}
 
-		accepted := make([]acceptedImportJob, 0, len(uploads))
-		for _, upload := range uploads {
+		jobUploads := make([]ports.ImportJobUpload, len(uploads))
+		for index, upload := range uploads {
 			logAcceptedUpload(c, upload.imagePath, logger)
-			job := importJobs.Enqueue(
-				ownerID,
-				upload.imagePath,
-				filepath.Base(upload.imagePath),
-				requestID(c),
-				upload.cleanup,
+			jobUploads[index] = ports.ImportJobUpload{
+				ImagePath:        upload.imagePath,
+				OriginalFilename: upload.originalFilename,
+				RequestID:        requestID(c),
+				Cleanup:          upload.cleanup,
+			}
+		}
+		jobs, err := importJobs.Enqueue(c.UserContext(), ownerID, jobUploads)
+		if err != nil {
+			logger.Errorw(
+				"scoreboard import queue failed",
+				"request_id", requestID(c),
+				"image_count", len(uploads),
+				"error", err,
 			)
-			accepted = append(accepted, newAcceptedImportJob(job))
+			return fiber.NewError(
+				fiber.StatusInternalServerError,
+				"could not create image processing jobs",
+			)
+		}
+		accepted := make([]acceptedImportJob, len(jobs))
+		for index := range jobs {
+			accepted[index] = newAcceptedImportJob(jobs[index])
 		}
 		if !batchResponse {
 			return c.Status(fiber.StatusAccepted).JSON(accepted[0])
@@ -290,18 +310,20 @@ func importScoreboardHandler(
 }
 
 type acceptedImportJob struct {
-	JobID       string                 `json:"job_id"`
-	Status      domain.ImportJobStatus `json:"status"`
-	StatusURL   string                 `json:"status_url"`
-	SubmittedAt time.Time              `json:"submitted_at"`
+	JobID            string                 `json:"job_id"`
+	OriginalFilename string                 `json:"original_filename"`
+	Status           domain.ImportJobStatus `json:"status"`
+	StatusURL        string                 `json:"status_url"`
+	SubmittedAt      time.Time              `json:"submitted_at"`
 }
 
 func newAcceptedImportJob(job domain.ImportJob) acceptedImportJob {
 	return acceptedImportJob{
-		JobID:       job.ID,
-		Status:      job.Status,
-		StatusURL:   "/v1/node-wars/jobs/" + job.ID,
-		SubmittedAt: job.SubmittedAt,
+		JobID:            job.ID,
+		OriginalFilename: job.OriginalFilename,
+		Status:           job.Status,
+		StatusURL:        "/v1/node-wars/jobs/" + job.ID,
+		SubmittedAt:      job.SubmittedAt,
 	}
 }
 
@@ -315,11 +337,64 @@ func importJobHandler(
 		if err != nil {
 			return err
 		}
-		job, ok := importJobs.Get(ownerID, c.Params("jobID"))
-		if !ok {
+		job, err := importJobs.Get(c.UserContext(), ownerID, c.Params("jobID"))
+		if errors.Is(err, ports.ErrImportJobNotFound) {
 			return fiber.NewError(fiber.StatusNotFound, "import job not found")
 		}
+		if err != nil {
+			logger.Errorw(
+				"import job read failed",
+				"request_id", requestID(c),
+				"job_id", c.Params("jobID"),
+				"error", err,
+			)
+			return fiber.NewError(
+				fiber.StatusInternalServerError,
+				"could not read import job",
+			)
+		}
 		return c.JSON(job)
+	}
+}
+
+const (
+	defaultImportJobListLimit = 50
+	maximumImportJobListLimit = 100
+)
+
+func importJobListHandler(
+	importJobs ports.ScoreboardImportJobUseCase,
+	identityVerifier ports.IdentityVerifier,
+	logger ports.Logger,
+) fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		ownerID, err := authenticatedOwner(c, identityVerifier, logger)
+		if err != nil {
+			return err
+		}
+		limit := defaultImportJobListLimit
+		if value := strings.TrimSpace(c.Query("limit")); value != "" {
+			limit, err = strconv.Atoi(value)
+			if err != nil || limit < 1 || limit > maximumImportJobListLimit {
+				return fiber.NewError(
+					fiber.StatusBadRequest,
+					"limit must be an integer between 1 and 100",
+				)
+			}
+		}
+		jobs, err := importJobs.List(c.UserContext(), ownerID, limit)
+		if err != nil {
+			logger.Errorw(
+				"import job list read failed",
+				"request_id", requestID(c),
+				"error", err,
+			)
+			return fiber.NewError(
+				fiber.StatusInternalServerError,
+				"could not list import jobs",
+			)
+		}
+		return c.JSON(jobs)
 	}
 }
 
@@ -417,8 +492,9 @@ var (
 )
 
 type stagedUpload struct {
-	imagePath string
-	cleanup   func()
+	imagePath        string
+	originalFilename string
+	cleanup          func()
 }
 
 func receiveUploadedImage(
@@ -466,8 +542,9 @@ func receiveAuthenticatedUploads(
 			return nil, batchResponse, err
 		}
 		staged = append(staged, stagedUpload{
-			imagePath: imagePath,
-			cleanup:   cleanup,
+			imagePath:        imagePath,
+			originalFilename: safeOriginalFilename(upload.Filename),
+			cleanup:          cleanup,
 		})
 	}
 	return staged, batchResponse, nil

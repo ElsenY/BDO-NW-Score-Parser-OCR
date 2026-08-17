@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -56,11 +57,16 @@ func (l *recordingLogger) contains(message string) bool {
 type fakeImportJobs struct {
 	job           domain.ImportJob
 	jobs          []domain.ImportJob
+	list          domain.ImportJobList
+	enqueueErr    error
+	getErr        error
+	listErr       error
 	found         bool
 	called        bool
 	enqueueCalls  int
 	ownerID       string
 	jobID         string
+	limit         int
 	sourceFile    string
 	sourceFiles   []string
 	requestID     string
@@ -70,34 +76,59 @@ type fakeImportJobs struct {
 }
 
 func (f *fakeImportJobs) Enqueue(
+	_ context.Context,
 	ownerID string,
-	imagePath string,
-	sourceFile string,
-	requestID string,
-	cleanup func(),
-) domain.ImportJob {
+	uploads []ports.ImportJobUpload,
+) ([]domain.ImportJob, error) {
 	f.called = true
-	callIndex := f.enqueueCalls
 	f.enqueueCalls++
-	_, statErr := os.Stat(imagePath)
-	f.imageExists = statErr == nil
 	f.ownerID = ownerID
-	f.sourceFile = sourceFile
-	f.sourceFiles = append(f.sourceFiles, sourceFile)
-	f.requestID = requestID
-	cleanup()
-	f.cleanupCalled = true
-	f.cleanupCalls++
-	if callIndex < len(f.jobs) {
-		return f.jobs[callIndex]
+	for _, upload := range uploads {
+		_, statErr := os.Stat(upload.ImagePath)
+		f.imageExists = f.imageExists || statErr == nil
+		f.sourceFile = upload.OriginalFilename
+		f.sourceFiles = append(f.sourceFiles, upload.OriginalFilename)
+		f.requestID = upload.RequestID
+		if upload.Cleanup != nil {
+			upload.Cleanup()
+			f.cleanupCalled = true
+			f.cleanupCalls++
+		}
 	}
-	return f.job
+	if f.enqueueErr != nil {
+		return nil, f.enqueueErr
+	}
+	if len(f.jobs) > 0 {
+		return f.jobs, nil
+	}
+	return []domain.ImportJob{f.job}, nil
 }
 
-func (f *fakeImportJobs) Get(ownerID string, jobID string) (domain.ImportJob, bool) {
+func (f *fakeImportJobs) Get(
+	_ context.Context,
+	ownerID string,
+	jobID string,
+) (domain.ImportJob, error) {
 	f.ownerID = ownerID
 	f.jobID = jobID
-	return f.job, f.found
+	if f.getErr != nil {
+		return domain.ImportJob{}, f.getErr
+	}
+	if !f.found {
+		return domain.ImportJob{}, ports.ErrImportJobNotFound
+	}
+	return f.job, nil
+
+}
+
+func (f *fakeImportJobs) List(
+	_ context.Context,
+	ownerID string,
+	limit int,
+) (domain.ImportJobList, error) {
+	f.ownerID = ownerID
+	f.limit = limit
+	return f.list, f.listErr
 }
 
 type fakeNodeWarReader struct {
@@ -394,7 +425,7 @@ func TestImportScoreboardsAcceptsAuthenticatedImageBatch(t *testing.T) {
 		accepted.Jobs[1].JobID != "job-two" {
 		t.Fatalf("accepted batch = %+v", accepted)
 	}
-	if jobs.enqueueCalls != 2 || jobs.cleanupCalls != 2 ||
+	if jobs.enqueueCalls != 1 || jobs.cleanupCalls != 2 ||
 		strings.Join(jobs.sourceFiles, ",") != "first.png,second.png" {
 		t.Fatalf(
 			"enqueue calls = %d, cleanup calls = %d, sources = %v",
@@ -402,6 +433,37 @@ func TestImportScoreboardsAcceptsAuthenticatedImageBatch(t *testing.T) {
 			jobs.cleanupCalls,
 			jobs.sourceFiles,
 		)
+	}
+}
+
+func TestImportScoreboardReturnsServerErrorWhenJobsCannotBeCreated(t *testing.T) {
+	jobs := &fakeImportJobs{enqueueErr: errors.New("database unavailable")}
+	app := NewWithPersistence(
+		&fakeScoreboardUseCase{},
+		jobs,
+		&fakeNodeWarReader{},
+		&fakeIdentityVerifier{userID: "user-id"},
+		1024*1024,
+		10,
+		ports.NopLogger{},
+	)
+	request := multipartRequest(t, "/v1/node-wars", "image", "score.png", pngBytes())
+	request.Header.Set("Authorization", "Bearer access-token")
+
+	response, err := app.Test(request, -1)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusInternalServerError {
+		t.Fatalf(
+			"status = %d, want %d",
+			response.StatusCode,
+			http.StatusInternalServerError,
+		)
+	}
+	if !jobs.cleanupCalled {
+		t.Fatal("staged upload was not cleaned after job creation failed")
 	}
 }
 
@@ -605,6 +667,52 @@ func TestGetImportJobReturnsNotFoundForUnknownOrUnownedJob(t *testing.T) {
 	}
 }
 
+func TestListImportJobsReturnsAuthenticatedUsersImages(t *testing.T) {
+	jobs := &fakeImportJobs{list: domain.ImportJobList{
+		Jobs: []domain.ImportJob{{
+			ID:               "job-id",
+			OriginalFilename: "original score.png",
+			Status:           domain.ImportJobProcessing,
+		}},
+		Count: 1,
+	}}
+	app := NewWithPersistence(
+		&fakeScoreboardUseCase{},
+		jobs,
+		&fakeNodeWarReader{},
+		&fakeIdentityVerifier{userID: "user-id"},
+		1024*1024,
+		10,
+		ports.NopLogger{},
+	)
+	request := httptest.NewRequest(
+		http.MethodGet,
+		"/v1/node-wars/jobs?limit=25",
+		nil,
+	)
+	request.Header.Set("Authorization", "Bearer access-token")
+
+	response, err := app.Test(request, -1)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(response.Body)
+		t.Fatalf("status = %d, body = %s", response.StatusCode, body)
+	}
+	var list domain.ImportJobList
+	if err := json.NewDecoder(response.Body).Decode(&list); err != nil {
+		t.Fatal(err)
+	}
+	if list.Count != 1 || list.Jobs[0].OriginalFilename != "original score.png" {
+		t.Fatalf("job list = %+v", list)
+	}
+	if jobs.ownerID != "user-id" || jobs.limit != 25 {
+		t.Fatalf("owner = %q, limit = %d", jobs.ownerID, jobs.limit)
+	}
+}
+
 func TestGetNodeWarScoresReturnsOwnedPlayers(t *testing.T) {
 	reader := &fakeNodeWarReader{result: domain.NodeWarScores{
 		ID:      "war-id",
@@ -749,4 +857,11 @@ func pngBytes() []byte {
 		[]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'},
 		[]byte("test")...,
 	)
+}
+
+func TestSafeOriginalFilenameRemovesPathsAndControlCharacters(t *testing.T) {
+	filename := safeOriginalFilename("C:\\uploads\\score\nboard.png")
+	if filename != "scoreboard.png" {
+		t.Fatalf("filename = %q, want %q", filename, "scoreboard.png")
+	}
 }

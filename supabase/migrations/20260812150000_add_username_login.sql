@@ -29,7 +29,7 @@ create table public.node_war_import_jobs (
     user_id uuid not null
         references auth.users (id) on delete cascade,
     node_war_id uuid
-        references public.node_wars (id) on delete set null,
+        references public.node_wars (id) on delete cascade,
     original_filename text not null,
     status text not null default 'queued',
     error_code text,

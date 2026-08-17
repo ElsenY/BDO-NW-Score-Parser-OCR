@@ -7,9 +7,12 @@ import (
 	"io"
 	"mime/multipart"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 var (
@@ -104,4 +107,28 @@ func safeFilenameStem(filename string) string {
 		stem = stem[:80]
 	}
 	return stem
+}
+
+func safeOriginalFilename(filename string) string {
+	filename = strings.ReplaceAll(filename, `\`, "/")
+	filename = path.Base(filename)
+	filename = strings.Map(func(character rune) rune {
+		if unicode.IsControl(character) {
+			return -1
+		}
+		return character
+	}, filename)
+	filename = strings.TrimSpace(filename)
+	if filename == "" || filename == "." || filename == "/" {
+		return "scoreboard"
+	}
+	for len(filename) > 255 {
+		_, size := utf8.DecodeLastRuneInString(filename)
+		filename = filename[:len(filename)-size]
+	}
+	filename = strings.TrimSpace(filename)
+	if filename == "" {
+		return "scoreboard"
+	}
+	return filename
 }

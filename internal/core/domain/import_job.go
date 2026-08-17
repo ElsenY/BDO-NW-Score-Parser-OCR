@@ -12,13 +12,20 @@ const (
 )
 
 type ImportJob struct {
-	ID          string            `json:"job_id"`
-	Status      ImportJobStatus   `json:"status"`
-	SubmittedAt time.Time         `json:"submitted_at"`
-	StartedAt   *time.Time        `json:"started_at,omitempty"`
-	FinishedAt  *time.Time        `json:"finished_at,omitempty"`
-	Result      *ImportedNodeWar  `json:"result,omitempty"`
-	Error       *ImportJobFailure `json:"error,omitempty"`
+	ID               string            `json:"job_id"`
+	OriginalFilename string            `json:"original_filename"`
+	Status           ImportJobStatus   `json:"status"`
+	SubmittedAt      time.Time         `json:"submitted_at"`
+	StartedAt        *time.Time        `json:"started_at,omitempty"`
+	FinishedAt       *time.Time        `json:"finished_at,omitempty"`
+	UpdatedAt        time.Time         `json:"updated_at"`
+	Result           *ImportedNodeWar  `json:"result,omitempty"`
+	Error            *ImportJobFailure `json:"error,omitempty"`
+}
+
+type ImportJobList struct {
+	Jobs  []ImportJob `json:"jobs"`
+	Count int         `json:"count"`
 }
 
 type ImportJobFailure struct {

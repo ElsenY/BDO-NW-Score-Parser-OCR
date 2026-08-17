@@ -44,6 +44,7 @@ func NewImporter(
 func (s *Importer) ImportScoreboard(
 	ctx context.Context,
 	ownerID string,
+	jobID string,
 	imagePath string,
 	sourceFile string,
 ) (domain.ImportedNodeWar, error) {
@@ -112,7 +113,7 @@ func (s *Importer) ImportScoreboard(
 		"request_id", requestID,
 		"player_count", len(war.Players),
 	)
-	id, err := s.repository.Create(ctx, ownerID, war)
+	id, err := s.repository.CompleteImport(ctx, ownerID, jobID, war)
 	if err != nil {
 		s.logger.Errorw(
 			"scoreboard persistence failed",

@@ -15,6 +15,10 @@ var ErrUnauthenticated = errors.New("authentication failed")
 
 var ErrNodeWarNotFound = errors.New("node war not found")
 
+var ErrImportJobNotFound = errors.New("import job not found")
+
+var ErrImportJobStateConflict = errors.New("import job state conflict")
+
 // ScoreboardUseCase is the inbound port exposed by the application core.
 type ScoreboardUseCase interface {
 	ParseScoreboard(ctx context.Context, imagePath string) ([]byte, error)
@@ -29,20 +33,35 @@ type ScoreboardImportUseCase interface {
 	ImportScoreboard(
 		ctx context.Context,
 		ownerID string,
+		jobID string,
 		imagePath string,
 		sourceFile string,
 	) (domain.ImportedNodeWar, error)
 }
 
+type ImportJobUpload struct {
+	ImagePath        string
+	OriginalFilename string
+	RequestID        string
+	Cleanup          func()
+}
+
 type ScoreboardImportJobUseCase interface {
 	Enqueue(
+		ctx context.Context,
 		ownerID string,
-		imagePath string,
-		sourceFile string,
-		requestID string,
-		cleanup func(),
-	) domain.ImportJob
-	Get(ownerID string, jobID string) (domain.ImportJob, bool)
+		uploads []ImportJobUpload,
+	) ([]domain.ImportJob, error)
+	Get(
+		ctx context.Context,
+		ownerID string,
+		jobID string,
+	) (domain.ImportJob, error)
+	List(
+		ctx context.Context,
+		ownerID string,
+		limit int,
+	) (domain.ImportJobList, error)
 }
 
 type NodeWarReadUseCase interface {
@@ -58,7 +77,42 @@ type NodeWarReadUseCase interface {
 }
 
 type NodeWarRepository interface {
-	Create(ctx context.Context, ownerID string, war domain.NodeWar) (string, error)
+	CompleteImport(
+		ctx context.Context,
+		ownerID string,
+		jobID string,
+		war domain.NodeWar,
+	) (string, error)
+}
+
+type ImportJobRepository interface {
+	CreateImportJobs(
+		ctx context.Context,
+		ownerID string,
+		originalFilenames []string,
+	) ([]domain.ImportJob, error)
+	MarkImportJobProcessing(
+		ctx context.Context,
+		ownerID string,
+		jobID string,
+	) error
+	MarkImportJobFailed(
+		ctx context.Context,
+		ownerID string,
+		jobID string,
+		failure domain.ImportJobFailure,
+	) error
+	GetImportJob(
+		ctx context.Context,
+		ownerID string,
+		jobID string,
+	) (domain.ImportJob, error)
+	ListImportJobs(
+		ctx context.Context,
+		ownerID string,
+		limit int,
+	) (domain.ImportJobList, error)
+	FailInterruptedImportJobs(ctx context.Context) (int64, error)
 }
 
 type NodeWarReadRepository interface {

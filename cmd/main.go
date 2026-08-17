@@ -54,6 +54,18 @@ func run(logger ports.Logger) error {
 		return err
 	}
 	defer repository.Close()
+	recoveryContext, recoveryCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	failedJobs, err := repository.FailInterruptedImportJobs(recoveryContext)
+	recoveryCancel()
+	if err != nil {
+		return err
+	}
+	if failedJobs > 0 {
+		logger.Warnw(
+			"interrupted image processing jobs marked failed",
+			"job_count", failedJobs,
+		)
+	}
 	identityVerifier, err := supabaseauth.New(cfg.SupabaseURL, cfg.SupabaseAPIKey, nil)
 	if err != nil {
 		return err
@@ -97,7 +109,7 @@ func run(logger ports.Logger) error {
 	)
 	importJobs := services.NewImportJobs(
 		importScoreboard,
-		cfg.ImportJobRetention,
+		repository,
 		logger,
 	)
 	nodeWarReader := services.NewNodeWarReader(repository)
@@ -124,7 +136,6 @@ func run(logger ports.Logger) error {
 		"ocr_language", cfg.OCRLanguage,
 		"ocr_cell_recognition_model", cfg.OCRCellRecognitionModel,
 		"ocr_family_recognition_model", cfg.OCRFamilyRecognitionModel,
-		"import_job_retention", cfg.ImportJobRetention,
 		"failed_output_dir", cfg.FailedOutputPath,
 	)
 	return app.Listen(cfg.Address)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"bdo-node-war-score-parser/internal/core/domain"
 	"bdo-node-war-score-parser/internal/core/ports"
@@ -22,6 +23,7 @@ type Repository struct {
 
 var _ ports.NodeWarRepository = (*Repository)(nil)
 var _ ports.NodeWarReadRepository = (*Repository)(nil)
+var _ ports.ImportJobRepository = (*Repository)(nil)
 var _ ports.UsernameRepository = (*Repository)(nil)
 
 func New(ctx context.Context, databaseURL string) (*Repository, error) {
@@ -44,12 +46,13 @@ func (r *Repository) Close() {
 	r.pool.Close()
 }
 
-func (r *Repository) Create(
+func (r *Repository) CompleteImport(
 	ctx context.Context,
 	ownerID string,
+	jobID string,
 	war domain.NodeWar,
 ) (string, error) {
-	return create(ctx, r.pool, ownerID, war)
+	return completeImport(ctx, r.pool, ownerID, jobID, war)
 }
 
 func (r *Repository) GetByID(
@@ -240,9 +243,39 @@ func create(
 	ownerID string,
 	war domain.NodeWar,
 ) (string, error) {
+	return createNodeWar(ctx, pool, ownerID, "", war)
+}
+
+func completeImport(
+	ctx context.Context,
+	pool transactionBeginner,
+	ownerID string,
+	jobID string,
+	war domain.NodeWar,
+) (string, error) {
+	if strings.TrimSpace(jobID) == "" {
+		return "", errors.New("import job ID is required")
+	}
+	return createNodeWar(ctx, pool, ownerID, jobID, war)
+}
+
+func createNodeWar(
+	ctx context.Context,
+	pool transactionBeginner,
+	ownerID string,
+	jobID string,
+	war domain.NodeWar,
+) (string, error) {
 	ownerUUID, err := postgresUUID(ownerID)
 	if err != nil {
 		return "", err
+	}
+	var jobUUID pgtype.UUID
+	if jobID != "" {
+		jobUUID, err = postgresUUID(jobID)
+		if err != nil {
+			return "", fmt.Errorf("invalid import job ID: %w", err)
+		}
 	}
 	metadata, err := json.Marshal(war.OCRMetadata)
 	if err != nil {
@@ -348,6 +381,31 @@ func create(
 		)
 		if err != nil {
 			return "", fmt.Errorf("insert player %d: %w", index, err)
+		}
+	}
+
+	if jobID != "" {
+		commandTag, err := transaction.Exec(
+			ctx,
+			`update public.node_war_import_jobs
+			set status = 'completed',
+				node_war_id = $1,
+				finished_at = now(),
+				updated_at = now(),
+				error_code = null,
+				error_message = null
+			where id = $2
+			  and user_id = $3
+			  and status = 'processing'`,
+			nodeWarID,
+			jobUUID,
+			ownerUUID,
+		)
+		if err != nil {
+			return "", fmt.Errorf("complete import job: %w", err)
+		}
+		if commandTag.RowsAffected() != 1 {
+			return "", ports.ErrImportJobStateConflict
 		}
 	}
 
