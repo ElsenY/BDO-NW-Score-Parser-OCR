@@ -14,11 +14,15 @@ Locked decisions:
 - Use global FIFO ordering.
 - Enforce configurable limits of 50 active jobs per user and 1,000 globally.
 - Retry transient failures up to three total attempts.
-- Keep failed images privately for seven days.
+- Keep failed images privately for three days.
+- Keep successfully processed images privately for thirty days.
 - Keep `/v1/parse` synchronous and share the same OCR concurrency limiter.
-- Start with `OCR_CONCURRENCY=1`; the fixed worker count equals this value.
+- Read `OCR_CONCURRENCY` from the environment; the fixed worker count equals
+  this value, with the existing default of one.
 - Queue waiting has no timeout; `OCR_TIMEOUT` starts only after an OCR slot is
   acquired.
+- Use PostgreSQL `LISTEN/NOTIFY` for immediate queue wake-ups and a 60-second
+  poll only as a missed-notification fallback.
 - Use AWS SDK for Go v2 with R2's S3-compatible endpoint.
 
 ## Implementation Changes
@@ -29,14 +33,30 @@ Add these columns to `node_war_import_jobs`:
 
 ```sql
 image_object_key text not null unique,
+image_size_bytes bigint not null
+    check (image_size_bytes >= 0),
 attempt_count integer not null default 0
     check (attempt_count >= 0),
 available_at timestamptz not null default now(),
 worker_id text,
 claim_token uuid,
 lease_expires_at timestamptz,
-image_cleaned_at timestamptz
+image_delete_after timestamptz,
+image_deleted_at timestamptz
 ```
+
+`image_size_bytes` records the validated source image size. Retained storage
+tracked by the application can be calculated without listing R2 objects:
+
+```sql
+select coalesce(sum(image_size_bytes), 0)
+from public.node_war_import_jobs
+where image_deleted_at is null;
+```
+
+This is the application's logical storage total. It can temporarily differ
+from R2's physical bucket usage while an object is being copied between
+prefixes, while lifecycle deletion is pending, or when an orphan exists.
 
 Replace the current active-job index with:
 
@@ -111,6 +131,7 @@ Use backend-generated keys:
 
 ```text
 imports/pending/{user_id}/{job_id}/source.{detected_extension}
+imports/completed/{yyyy-mm-dd}/{user_id}/{job_id}/source.{detected_extension}
 imports/failed/{yyyy-mm-dd}/{user_id}/{job_id}/source.{detected_extension}
 ```
 
@@ -119,14 +140,18 @@ Refactor enqueueing:
 1. Authenticate and validate the multipart uploads as today.
 2. Perform a preliminary active-job capacity check.
 3. Generate UUID job IDs and R2 keys in Go.
-4. Upload every validated image to R2.
+4. Record each validated file's byte size and upload it to R2.
 5. In one PostgreSQL transaction:
    - Acquire global and per-user transaction advisory locks in that order.
    - Recheck active counts.
    - Reject the entire batch if it would exceed 50 per user or 1,000 globally.
    - Insert every job as `queued` with its fixed ID and object key.
-6. On commit, send one non-blocking wake signal and return `202`.
-7. Remove all request-local temporary files.
+6. In the same transaction, call
+   `pg_notify('node_war_import_jobs', '')`; PostgreSQL delivers one
+   notification after the batch commit.
+7. Forward local and PostgreSQL notifications into one non-blocking,
+   capacity-one Go wake channel and return `202`.
+8. Remove all request-local temporary files.
 
 The authoritative capacity check occurs inside the insertion transaction. The
 preliminary check only avoids unnecessary R2 uploads.
@@ -159,8 +184,12 @@ Create a worker manager with:
 
 - Exactly `OCR_CONCURRENCY` long-lived workers.
 - A buffered `chan struct{}` with capacity one.
-- A two-second PostgreSQL polling fallback.
-- An immediate queue check at startup.
+- A dedicated PostgreSQL connection executing
+  `LISTEN node_war_import_jobs`.
+- A 60-second PostgreSQL polling fallback.
+- An immediate queue check after `LISTEN` succeeds at startup, avoiding the
+  notification-registration race.
+- Automatic listener reconnection with exponential backoff.
 - A recovery loop running once per minute.
 - Exponential database-error backoff with jitter.
 - Application-context cancellation and graceful shutdown support.
@@ -168,7 +197,7 @@ Create a worker manager with:
 Worker behavior:
 
 ```text
-wait for wake signal, poll tick, or startup
+wait for wake signal, retry-due timer, 60-second fallback, or startup
     -> claim oldest eligible job
     -> send another coalesced wake signal for idle peers
     -> start lease heartbeat
@@ -183,6 +212,17 @@ wait for wake signal, poll tick, or startup
 The channel contains no job data. If full, additional signals are discarded
 safely because PostgreSQL contains the durable jobs. Workers keep claiming
 while backlog exists.
+
+After a worker claims a job, it sends another local coalesced wake signal
+before processing so another idle worker can help drain the backlog. After
+finishing a job, it immediately attempts another claim without waiting for a
+notification or fallback poll.
+
+When no job is currently eligible but queued retries have a future
+`available_at`, query the earliest value and arm an in-process timer for that
+instant. The 60-second poll remains the durability fallback if that timer or a
+notification is lost during restart. `NOTIFY` never contains job data and is
+never treated as the durable queue.
 
 Use a one-minute heartbeat and fifteen-minute lease. Heartbeat continues
 during download, OCR-slot waiting, OCR, normalization, and persistence.
@@ -241,27 +281,40 @@ HTTP request context.
 
 Terminal object handling:
 
-- On completion, commit the database transaction first, then delete the
-  pending object and set `image_cleaned_at`.
-- On terminal failure, copy the pending object to `imports/failed/...`,
-  conditionally mark the job failed, then delete the pending copy.
-- If the failed-image copy fails, still mark the job failed and retain the
-  pending object for the cleanup sweeper.
+- On completion, copy the pending object to `imports/completed/...`. The
+  atomic completion transaction records the resulting key and sets
+  `image_delete_after = finished_at + 30 days`, then the worker deletes the
+  pending copy.
+- On terminal failure, copy the pending object to `imports/failed/...`. The
+  conditional failure update records the resulting key and sets
+  `image_delete_after = finished_at + 3 days`, then the worker deletes the
+  pending copy.
+- If either retention copy fails, still record the terminal job using the
+  existing pending key and the same retention deadline. The cleanup worker
+  will delete that object when it becomes due.
+- If a database transition fails after a copy, delete the new retention copy
+  and leave the pending object for the current valid owner or lease recovery.
 - Storage cleanup failure never changes a completed or failed job back to
   another status.
-- Apply an R2 seven-day lifecycle rule only to `imports/failed/`.
+- Apply an R2 thirty-day lifecycle rule to `imports/completed/` and a
+  three-day lifecycle rule to `imports/failed/` as safety nets.
 - Never apply short expiration to `imports/pending/`, because queue waiting is
   unlimited.
-- Prune existing local OCR diagnostic archives after seven days as well.
+- Prune existing local OCR diagnostic archives after three days as well.
 
-Add a daily orphan/cleanup pass:
+Add an hourly retention cleanup pass and a daily orphan pass:
 
-- Delete completed-job objects where `image_cleaned_at` is null.
-- Delete failed-job objects older than seven days and mark them cleaned.
+- Delete terminal-job objects where `image_deleted_at` is null and
+  `image_delete_after <= now()`; treat an already-missing R2 object as
+  successful, then set `image_deleted_at = now()`.
 - List pending objects older than 24 hours, check whether each key belongs to
   an active database job, and delete only objects with no matching job.
 - Process paginated batches so cleanup does not load the entire bucket into
   memory.
+
+The application cleanup pass is authoritative for `image_deleted_at`. R2
+lifecycle rules are secondary safeguards because lifecycle expiration may be
+applied after the nominal expiration time and cannot update PostgreSQL.
 
 Add and document these settings:
 
@@ -269,21 +322,23 @@ Add and document these settings:
 R2_API_ENDPOINT=
 R2_ACCESS_KEY_ID=
 R2_SECRET_ACCESS_KEY=
-R2_BUCKET=node-war-score-parser-scoreboard-image
+R2_BUCKET=YOUR_R2_BUCKET_NAME
 R2_OBJECT_PREFIX=imports
 R2_IO_TIMEOUT=1m
 
-QUEUE_POLL_INTERVAL=2s
+QUEUE_POLL_INTERVAL=60s
 QUEUE_LEASE_DURATION=15m
 QUEUE_HEARTBEAT_INTERVAL=1m
 QUEUE_RECOVERY_INTERVAL=1m
 QUEUE_MAX_ATTEMPTS=3
 MAX_QUEUED_JOBS_PER_USER=50
 MAX_QUEUED_JOBS_GLOBAL=1000
-FAILED_IMAGE_RETENTION=168h
+FAILED_IMAGE_RETENTION=72h
+COMPLETED_IMAGE_RETENTION=720h
+IMAGE_CLEANUP_INTERVAL=1h
 SHUTDOWN_TIMEOUT=30s
 
-OCR_CONCURRENCY=1
+# OCR_CONCURRENCY=1
 OCR_TIMEOUT=10m
 ```
 
@@ -298,9 +353,9 @@ Replace blocking server startup with signal-aware orchestration:
 - Cancel remaining workers after the grace period.
 - Leave unfinished processing jobs for lease recovery.
 
-Preserve existing job response fields. Queue internals—object keys, claim
-tokens, worker IDs, leases, and attempt counts—must not be added to public
-JSON.
+Preserve existing job response fields. Queue internals—object keys, image
+sizes, retention timestamps, claim tokens, worker IDs, leases, and attempt
+counts—must not be added to public JSON.
 
 ## Test and Acceptance Plan
 
@@ -308,6 +363,7 @@ Add unit and repository coverage for:
 
 - Batch enqueue uploads all objects before inserting rows.
 - R2 or database failure compensates previously uploaded objects.
+- Enqueue records the exact validated `image_size_bytes` value.
 - Queue capacity is rechecked transactionally and rejects the whole batch.
 - FIFO claim returns the oldest eligible job.
 - Future `available_at` jobs are skipped.
@@ -317,14 +373,25 @@ Add unit and repository coverage for:
 - Expired leases requeue or fail according to attempt count.
 - Retry backoff is 10 seconds, then 60 seconds.
 - Invalid images and OCR timeouts do not retry.
-- Polling processes jobs when no wake signal exists.
+- One PostgreSQL notification is emitted only after a batch transaction
+  commits.
+- The listener registers before the startup queue scan and reconnects after a
+  connection loss.
+- A notification wakes workers promptly, while the 60-second fallback finds
+  work after a missed notification.
+- A queued retry wakes at its next `available_at` without requiring rapid
+  polling.
 - Wake notifications reduce latency but never carry job data.
 - A large database backlog does not create per-job goroutines.
 - OCR timeout begins after semaphore acquisition.
 - `/v1/parse` and workers respect one combined concurrency limit.
 - Completion remains atomic with Node War persistence.
-- Completed cleanup failure does not change completed status.
-- Failed images move to the retention prefix and pending copies are removed.
+- Completed images move to their retention prefix for thirty days.
+- Failed images move to their retention prefix for three days.
+- Cleanup sets `image_deleted_at` only after deletion succeeds or the object
+  is confirmed missing.
+- Current tracked storage sums only rows whose `image_deleted_at` is null.
+- Retention cleanup failure does not change a terminal job's status.
 - Temporary directories are removed on all success and failure paths.
 - Shutdown leaves queued jobs untouched and processing jobs recoverable.
 - Job detail/list endpoints remain owner-scoped and API-compatible.
@@ -350,8 +417,10 @@ Manual acceptance scenarios:
 5. Fill the per-user/global limits and verify whole-batch `429`.
 6. Occupy the OCR slot with `/v1/parse` and verify the background job waits
    without consuming its OCR timeout.
-7. Confirm completed objects are removed and failed objects expire after seven
-   days.
+7. Confirm completed images remain for thirty days and failed images remain
+   for three days, after which cleanup sets `image_deleted_at`.
+8. Disconnect the PostgreSQL listener and verify the 60-second fallback still
+   discovers queued work.
 
 Implementation is complete when these scenarios pass, existing API tests
 remain green, no code path starts one goroutine per queued image, and queued
